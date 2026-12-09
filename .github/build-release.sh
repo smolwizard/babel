@@ -55,6 +55,19 @@ theirs="$(g show "${commit}:app/release-key.pub" 2>/dev/null | awk '{print $1, $
 rm -rf "${OUT}"; mkdir -p "${OUT}" "${T}/Babel"
 date_iso="$(g log -1 --format=%cI "${commit}")"
 g archive --format=tar "${commit}" install.sh uninstall.sh "HOW TO INSTALL.txt" app | tar -xf - -C "${T}/Babel"
+# The fast engine, built on a Mac by .github/workflows/metal-engine.yml: babel-metal and the
+# kernels it compiles at start (cohere-metal_CohereMetal.bundle) go next to app/metal/export.py.
+# Without it (BABEL_METAL_DIR unset, as in the tests) Babel uses its PyTorch engine.
+metal="no"
+if [[ -n "${BABEL_METAL_DIR:-}" ]]; then
+  # The bundle is flat or has Contents/Resources, depending on the SwiftPM version.
+  [[ -x "${BABEL_METAL_DIR}/babel-metal" && -n "$(find "${BABEL_METAL_DIR}/cohere-metal_CohereMetal.bundle" -name Kernels.metal 2>/dev/null)" ]] \
+    || die "BABEL_METAL_DIR (${BABEL_METAL_DIR}) has no babel-metal with its kernels."
+  cp "${BABEL_METAL_DIR}/babel-metal" "${T}/Babel/app/metal/babel-metal"
+  cp -R "${BABEL_METAL_DIR}/cohere-metal_CohereMetal.bundle" "${T}/Babel/app/metal/"
+  chmod 755 "${T}/Babel/app/metal/babel-metal"
+  metal="yes"
+fi
 printf 'url=%s\n' "${FEED_URL}" > "${T}/Babel/feed.conf"
 {
   echo "commit=${commit}"
@@ -62,6 +75,7 @@ printf 'url=%s\n' "${FEED_URL}" > "${T}/Babel/feed.conf"
   echo "tag=${TAG}"
   echo "date=${date_iso}"
   echo "channel=release"
+  echo "metal=${metal}"
 } > "${T}/Babel/BUILD"
 
 zipname="Babel-${VERSION}.zip"

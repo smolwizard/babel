@@ -1,0 +1,52 @@
+# Builds Babel's fast speech engine (app/metal: babel-metal, on cohere-metal's Metal kernels) on a Mac.
+# The release workflow calls it and puts the result in the release zip; it also runs on every push to
+# main, so a build problem shows up before anyone tags a release. Running it needs macOS 26's SDK
+# (Xcode 26 or later); the program it builds starts on macOS 15 and runs the model on macOS 26.
+name: Fast engine
+
+on:
+  push:
+    branches: [main]
+    paths: ["app/metal/**", ".github/workflows/metal-engine.yml"]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use the newest Xcode
+        run: |
+          x="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n 1)"
+          [[ -n "${x}" ]] && sudo xcode-select -s "${x}/Contents/Developer"
+          xcodebuild -version
+          swift --version
+
+      - name: Build
+        working-directory: app/metal
+        run: |
+          [[ "$(grep -o 'revision: "[0-9a-f]*"' Package.swift | cut -d'"' -f2)" == "$(cat REVISION)" ]] \
+            || { echo "Package.swift and REVISION pin different cohere-metal commits"; exit 1; }
+          swift build -c release --arch arm64 --product babel-metal
+          bin="$(swift build -c release --arch arm64 --show-bin-path)"
+          mkdir -p out
+          cp "${bin}/babel-metal" out/
+          cp -R "${bin}/cohere-metal_CohereMetal.bundle" out/
+          ls -lR out
+          # It must start and answer without a model: it says the model is missing (or the macOS is too old).
+          reply="$(./out/babel-metal "${RUNNER_TEMP}/no-model" < /dev/null || true)"
+          echo "${reply}"
+          [[ "${reply}" == *'"error"'* ]] || { echo "babel-metal didn't answer"; exit 1; }
+          tar -czf "${RUNNER_TEMP}/babel-metal.tar.gz" -C out .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: babel-metal
+          path: ${{ runner.temp }}/babel-metal.tar.gz
+          retention-days: 7
+          if-no-files-found: error

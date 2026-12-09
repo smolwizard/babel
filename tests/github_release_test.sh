@@ -55,7 +55,14 @@ git -C "${S}" tag -a "v${v0}" -m "Babel ${v0}
 
 - Hands-free dictation
 - A calendar of your dictations"
-out="$(BABEL_SIGNING_KEY="$(cat "${T}/key")" bash "${S}/.github/build-release.sh" "v${v0}" "${T}/rel" 2>&1)" \
+# The fast engine as the macOS job hands it over (babel-metal and its kernels' bundle).
+M="${T}/metal-built"
+mkdir -p "${M}/cohere-metal_CohereMetal.bundle"
+printf '#!/bin/sh\necho fake\n' > "${M}/babel-metal"; chmod 755 "${M}/babel-metal"
+echo "kernel void k() {}" > "${M}/cohere-metal_CohereMetal.bundle/Kernels.metal"
+out="$(BABEL_METAL_DIR="${T}/nowhere" BABEL_SIGNING_KEY="$(cat "${T}/key")" bash "${S}/.github/build-release.sh" "v${v0}" "${T}/rel" 2>&1)" \
+  && bad "built without the fast engine it was given" || ok "a missing fast engine build stops the release"
+out="$(BABEL_METAL_DIR="${M}" BABEL_SIGNING_KEY="$(cat "${T}/key")" bash "${S}/.github/build-release.sh" "v${v0}" "${T}/rel" 2>&1)" \
   && ok "builds and signs v${v0} (key from the secret)" || bad "build v${v0}" "${out}"
 for f in "Babel-${v0}.zip" Babel.zip latest.txt latest.txt.sig notes.md; do
   [[ -s "${T}/rel/${f}" ]] || bad "missing ${f}"
@@ -72,6 +79,9 @@ mkdir -p "${T}/z" && unzip -q "${T}/rel/Babel-${v0}.zip" -d "${T}/z"
   || bad "feed.conf" "$(cat "${T}/z/Babel/feed.conf")"
 [[ -f "${T}/z/Babel/HOW TO INSTALL.txt" && -x "${T}/z/Babel/install.sh" && -x "${T}/z/Babel/app/update.sh" ]] \
   && ok "zip has the app, the install note, and keeps exec bits" || bad "zip contents"
+[[ -x "${T}/z/Babel/app/metal/babel-metal" && -f "${T}/z/Babel/app/metal/cohere-metal_CohereMetal.bundle/Kernels.metal" \
+   && -f "${T}/z/Babel/app/metal/export.py" && "$(grep -c '^metal=yes$' "${T}/z/Babel/BUILD")" == 1 ]] \
+  && ok "the zip has the fast engine, runnable, with its kernels and export.py" || bad "fast engine in the zip"
 [[ ! -e "${T}/z/Babel/tools" && ! -e "${T}/z/Babel/site" && ! -e "${T}/z/Babel/.github" ]] && ok "only the app in the zip" || bad "extra files in the zip"
 grep -q "releases/latest/download/Babel.zip" "${T}/rel/notes.md" && ok "the release page shows the install command" || bad "notes.md"
 
@@ -85,6 +95,9 @@ bash "${T}/z/Babel/install.sh" --status | sed -n 's/^bundle_inputs=//p' > "${BAB
 out="$(bash "${T}/z/Babel/install.sh" --code-only 2>&1)" && ok "installs from the zip" || bad "install" "${out}"
 installed() { sed -n 's/^APP_VERSION = "\(.*\)"/\1/p' "${BABEL_HOME}/app/babel.py"; }
 upd() { bash "${BABEL_HOME}/app/update.sh" "$@"; }
+[[ -x "${BABEL_HOME}/app/metal/babel-metal" && -f "${BABEL_HOME}/app/metal/cohere-metal_CohereMetal.bundle/Kernels.metal" \
+   && -f "${BABEL_HOME}/app/metal/export.py" && -f "${BABEL_HOME}/app/metal/REVISION" && ! -e "${BABEL_HOME}/app/metal/Package.swift" ]] \
+  && ok "the fast engine is installed next to babel.py (without its sources)" || bad "fast engine installed" "$(ls -R "${BABEL_HOME}/app/metal")"
 out="$(upd --check 2>&1)"
 [[ "${out}" == *"new=0"* ]] && ok "up to date right after installing" || bad "check after install" "${out}"
 
@@ -113,6 +126,8 @@ out="$(upd 2>&1)"; [[ "$(installed)" == "${v0}" ]] && ok "a changed zip is refus
 cp "${T}/zip.good" "${T}/rel/Babel-${v1}.zip"
 out="$(upd 2>&1)"
 [[ "$(installed)" == "${v1}" ]] && ok "updates to ${v1}" || bad "update to ${v1}" "${out}"
+[[ -f "${BABEL_HOME}/app/metal/export.py" && ! -e "${BABEL_HOME}/app/metal/babel-metal" ]] \
+  && ok "a release without the fast engine removes the old one (it never runs against a newer export.py)" || bad "stale babel-metal kept"
 [[ "$(cat "${BABEL_HOME}/app/feed.conf")" == "url=${FEED_URL}" ]] && ok "and keeps following the GitHub releases" || bad "feed.conf after update"
 
 echo

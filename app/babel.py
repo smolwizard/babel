@@ -7,12 +7,14 @@ your history. Runs Cohere Transcribe 2 Nano (or Underdog Bark 3.0) fully on your
 """
 import copy
 import datetime as dt
+import gc
 import hashlib
 import json
 import logging
 import os
 import queue
 import re
+import select
 import shutil
 import subprocess
 import sys
@@ -23,11 +25,13 @@ import uuid
 from pathlib import Path
 
 APP_NAME = "Babel"
-APP_VERSION = "3.7"
+APP_VERSION = "3.8"
 BUNDLE_ID = "com.local.babel"
 APP_HOME = Path(os.environ.get("BABEL_HOME", Path.home() / ".babel"))
 MODEL_DIR = APP_HOME / "model"                  # Underdog Bark 3.0
 T2_MODEL_DIR = APP_HOME / "model-transcribe2"   # Cohere Transcribe 2 Nano
+METAL_DIR = Path(__file__).resolve().parent / "metal"  # the fast engine (babel-metal), from the release
+METAL_MODEL_DIR = APP_HOME / "model-metal"     # Transcribe 2 Nano exported for it, made on this Mac
 LOG_FILE = APP_HOME / "babel.log"
 CONFIG_FILE = APP_HOME / "config.json"
 HISTORY_FILE = APP_HOME / "history.jsonl"
@@ -42,6 +46,7 @@ DEFAULTS = {
     "language": "auto",          # Transcribe 2 only: auto (detects it) or a code like "en", "de"
     "transcript_mode": "clean",  # Transcribe 2 only: clean (drops "uh", repeats) | verbatim
     "device": "auto",            # auto (Apple GPU, falls back to CPU) | mps | cpu
+    "fast_engine": True,         # Transcribe 2 on Metal kernels (macOS 26+), PyTorch when it can't
     "delivery": "auto",          # auto: type into the text field, toast if none | type | popup
     "insert_method": "type",     # type: types the text (no clipboard, no menu flash) | paste: Cmd+V
     "min_hold_seconds": 0.3,     # shorter fn taps are ignored
@@ -322,20 +327,389 @@ def to_16k(audio, sr):
     return wave
 
 
+# --------------------------------------------------------------------------- fast engine
+# Transcribe 2 Nano on cohere-metal's hand-written Metal kernels (MIT, app/metal): the same accuracy
+# as PyTorch, several times faster, and much less memory. It needs macOS 26 and babel-metal, which
+# the GitHub releases bring (built on a Mac by .github/workflows/metal-engine.yml). The model is
+# exported for it once, in the background, from Babel's own copy with the PyTorch Babel already has
+# (app/metal/export.py, unchanged from the pinned cohere-metal commit). Until that is done, and
+# whenever any of it is missing or fails, Babel uses the PyTorch engine as before.
+METAL_FAILED = APP_HOME / "model-metal.failed"   # the export failed for this engine + model: don't retry
+METAL_EXPORT_LOG = APP_HOME / "model-metal.log"
+_metal_lock = threading.Lock()
+_metal_export = {"thread": None}
+_metal_broken = {}    # why it couldn't start, for the rest of this run of Babel
+
+
+class MetalError(RuntimeError):
+    def __init__(self, message, code=""):
+        super().__init__(message)
+        self.code = code
+
+
+_macos = {}
+
+
+def macos_major():
+    """The macOS major version (26 for Tahoe); 0 if unknown. sw_vers, because Python's own answer
+    can be "16" on macOS 26 for programs built with an older SDK."""
+    if "major" not in _macos:
+        try:
+            out = subprocess.run(["/usr/bin/sw_vers", "-productVersion"], capture_output=True,
+                                 text=True, timeout=5).stdout
+            _macos["major"] = int(out.strip().split(".")[0])
+        except Exception:
+            _macos["major"] = 0
+    return _macos["major"]
+
+
+def apple_silicon():
+    return sys.platform == "darwin" and os.uname().machine == "arm64"
+
+
+def metal_stamp():
+    """What the exported model is made from: the engine's commit and the model's revision."""
+    try:
+        rev = (METAL_DIR / "REVISION").read_text().strip()
+        model = (T2_MODEL_DIR / "REVISION").read_text().strip()
+    except OSError:
+        return None
+    return f"cohere-metal {rev}\nmodel {model}\n" if rev and model else None
+
+
+def metal_unavailable():
+    """Why the fast engine can't be used, or "" if it can (its model may still need exporting)."""
+    if not CFG.get("fast_engine", True):
+        return "switched off in Settings"
+    if CFG.get("device") == "cpu":
+        return "the speech model is set to run on the processor"
+    if not apple_silicon():
+        return "it needs a Mac with Apple silicon"
+    if not (METAL_DIR / "babel-metal").is_file():
+        return "this copy of Babel doesn't include it (the GitHub releases do)"
+    if macos_major() < 26:
+        return "it needs macOS 26 or later"
+    if metal_stamp() is None:
+        return "the speech model has no recorded revision"
+    return _metal_broken.get("why", "")
+
+
+def note_metal_broken(error):
+    _metal_broken["why"] = f"it stopped working ({error})"
+    log.warning("Fast engine: %s - using PyTorch until Babel restarts", error)
+
+
+def metal_model_ready():
+    try:
+        return ((METAL_MODEL_DIR / "BUILT").read_text() == metal_stamp()
+                and (METAL_MODEL_DIR / "weights.bin").is_file() and (METAL_MODEL_DIR / "index.json").is_file())
+    except OSError:
+        return False
+
+
+def start_metal_export():
+    """Exports the model for the fast engine in the background. Returns the thread doing it, or None
+    if it failed before for this engine and model (a new release tries again)."""
+    with _metal_lock:
+        t = _metal_export["thread"]
+        if t is not None and t.is_alive():
+            return t
+        stamp = metal_stamp()
+        try:
+            if stamp is None or METAL_FAILED.read_text() == stamp:
+                return None
+        except OSError:
+            pass
+        t = threading.Thread(target=_export_metal_model, args=(stamp,), daemon=True, name="metal-export")
+        _metal_export["thread"] = t
+        t.start()
+        return t
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+
+
+def _export_metal_model(stamp):
+    # Its own folder per run of Babel: an export left running by a Babel that quit can't
+    # write into this one. Leftovers are removed once the Babel that made them is gone.
+    tmp = APP_HOME / f"model-metal.export-{os.getpid()}"
+    py = APP_HOME / "runtime" / "venv" / "bin" / "python"
+    t0 = time.time()
+    try:
+        for old in APP_HOME.glob("model-metal.export-*"):
+            suffix = old.name.rsplit("-", 1)[-1]
+            if old != tmp and (not suffix.isdigit() or not _pid_alive(int(suffix))):
+                shutil.rmtree(old, ignore_errors=True)
+        if shutil.disk_usage(APP_HOME).free < 3 * 2**30:
+            log.warning("Fast engine: less than 3 GB free, so its model (about 1 GB) isn't prepared yet")
+            return   # tried again at the next start
+        shutil.rmtree(tmp, ignore_errors=True)
+        log.info("Fast engine: preparing the speech model for it (once, a minute or two)")
+        env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", PYTHONUNBUFFERED="1")
+        with open(METAL_EXPORT_LOG, "w") as out:
+            r = subprocess.run(["/usr/bin/nice", "-n", "10", str(py), "-I", str(METAL_DIR / "export.py"),
+                                "--model-dir", str(T2_MODEL_DIR), "--out", str(tmp), "--skip-alignment"],
+                               stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                               env=env, timeout=3600)
+        if r.returncode != 0 or not (tmp / "weights.bin").is_file() or not (tmp / "index.json").is_file():
+            raise RuntimeError(f"export.py exited with code {r.returncode} (see {METAL_EXPORT_LOG.name})")
+        (tmp / "BUILT").write_text(stamp)
+        shutil.rmtree(METAL_MODEL_DIR, ignore_errors=True)
+        tmp.rename(METAL_MODEL_DIR)
+        log.info("Fast engine: model ready in %.0fs", time.time() - t0)
+    except Exception:
+        log.exception("Fast engine: preparing its model failed - Babel keeps using PyTorch")
+        shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            METAL_FAILED.write_text(stamp)
+        except OSError:
+            pass
+
+
+def f32le(audio):
+    """Samples as little-endian float32 bytes, and how many there are."""
+    if hasattr(audio, "dtype"):
+        a = np.ascontiguousarray(audio, dtype="<f4")
+        return a.tobytes(), int(a.size)
+    import array
+    a = array.array("f", (float(x) for x in audio))
+    if sys.byteorder != "little":
+        a.byteswap()
+    return a.tobytes(), len(a)
+
+
+class MetalHelper:
+    """babel-metal, started once and kept: it holds the model on the GPU and answers one request at a
+    time over a pipe (the protocol is described in app/metal/Sources/babel-metal/main.swift)."""
+
+    START_TIMEOUT = 180   # the first start compiles the kernels for this GPU
+
+    def __init__(self, exe, model_dir, timeout=None):
+        t0 = time.time()
+        self.lock = threading.Lock()
+        self.buf = b""
+        self.err = open(APP_HOME / "babel-metal.log", "ab")
+        self.proc = subprocess.Popen([str(exe), str(model_dir)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=self.err, bufsize=0, close_fds=True)
+        try:
+            hello = self._reply(timeout or self.START_TIMEOUT)
+        except Exception:
+            self.close(wait=False)
+            raise
+        if not hello.get("ready"):
+            self.close()
+            raise MetalError(hello.get("error") or "it didn't start", hello.get("code", ""))
+        self.info = hello
+        self.seconds = time.time() - t0
+
+    def _reply(self, timeout=None):
+        fd = self.proc.stdout.fileno()
+        deadline = None if timeout is None else time.time() + timeout
+        while b"\n" not in self.buf:
+            if deadline is not None:
+                left = deadline - time.time()
+                if left <= 0:
+                    raise MetalError("no answer in time", "timeout")
+                if not select.select([fd], [], [], left)[0]:
+                    continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                raise MetalError(f"it stopped (exit code {self.proc.poll()})", "stopped")
+            self.buf += chunk
+        line, self.buf = self.buf.split(b"\n", 1)
+        return json.loads(line.decode("utf-8"))
+
+    def _send(self, data):
+        fd = self.proc.stdin.fileno()
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+
+    def transcribe(self, audio, mode="clean", language="auto"):
+        data, n = f32le(audio)
+        head = json.dumps({"op": "transcribe", "n": n, "mode": mode, "language": language}).encode() + b"\n"
+        with self.lock:
+            self._send(head + data)
+            reply = self._reply()
+        if "error" in reply:
+            raise MetalError(reply["error"], "transcribe")
+        return (reply.get("text") or "").strip()
+
+    def warm(self):
+        """Runs the model on a moment of silence to keep the GPU clocks up. Skipped while it's busy."""
+        if not self.lock.acquire(blocking=False):
+            return True
+        try:
+            self._send(b'{"op":"warm"}\n')
+            return "error" not in self._reply(timeout=10)
+        except Exception:
+            self.close(wait=False)   # a late answer would be read as the next transcription's
+            return False
+        finally:
+            self.lock.release()
+
+    def alive(self):
+        return self.proc.poll() is None
+
+    def close(self, wait=True):
+        p = self.proc
+        try:
+            p.stdin.close()      # it quits when its input ends
+        except Exception:
+            pass
+        try:
+            if not wait:
+                raise subprocess.TimeoutExpired(p.args, 0)
+            p.wait(timeout=2)
+        except Exception:
+            try:
+                p.kill()
+            except Exception:
+                pass
+            threading.Thread(target=p.wait, daemon=True).start()
+        try:
+            self.err.close()
+        except Exception:
+            pass
+
+
 class Engine:
     """Keeps the speech model loaded so every dictation is fast."""
 
     PAD_SECONDS = 0.25  # Bark: silence before the audio - the setting the model was evaluated with
 
-    def __init__(self):
+    WARM_EVERY = 0.2   # fast engine: keep the GPU clocks up this often while someone talks…
+    WARM_FOR = 120     # …for at most this long
+
+    def __init__(self, allow_metal=True):
         self.model = None
         self.device = None
         self.processor = None
         self.kind = None
+        self.allow_metal = allow_metal
+        self.metal = None       # MetalHelper while the fast engine is in use
+        self._pending = None    # one started in the background, taken over by the next transcription
+        self._closed = False
+        self._warming = None
 
     def load(self):
-        import torch
         kind = wanted_model()
+        self._drop_metal()
+        if kind == "transcribe2" and self.allow_metal and self._start_metal():
+            return
+        self._load_torch(kind)
+        if kind == "transcribe2" and self.allow_metal and not metal_unavailable():
+            # Its model is being prepared: switch over when it's done, without a restart.
+            threading.Thread(target=self._metal_when_ready, daemon=True, name="metal-wait").start()
+
+    # ---- the fast engine (see MetalHelper)
+    def _start_metal(self):
+        why = metal_unavailable()
+        if why:
+            log.info("Fast engine not used: %s", why)
+            return False
+        if not metal_model_ready():
+            if start_metal_export() is None:
+                log.info("Fast engine not used: preparing its model failed before (see %s)", METAL_EXPORT_LOG.name)
+            return False
+        try:
+            helper = MetalHelper(METAL_DIR / "babel-metal", METAL_MODEL_DIR)
+        except Exception as e:
+            note_metal_broken(e)
+            return False
+        self._use_metal(helper)
+        return True
+
+    def _metal_when_ready(self):
+        if not metal_model_ready():
+            t = start_metal_export()
+            if t is None:
+                return
+            t.join()
+            if not metal_model_ready():
+                return
+        if self._closed or self.metal is not None:
+            return
+        try:
+            helper = MetalHelper(METAL_DIR / "babel-metal", METAL_MODEL_DIR)
+        except Exception as e:
+            note_metal_broken(e)
+            return
+        if self._closed:
+            helper.close()
+            return
+        self._pending = helper
+
+    def _use_metal(self, helper):
+        self.metal, self._pending = helper, None
+        self.device, self.kind = "metal", "transcribe2"
+        self._run = self._run_metal
+        log.info("Model transcribe2 ready on the fast engine (%s, %s) in %.1fs",
+                 helper.info.get("gpu", "GPU"), helper.info.get("profile", "?"), helper.seconds)
+        if self.model is not None:   # PyTorch's copy isn't needed any more: give the memory back
+            self.model = self.processor = None
+            gc.collect()
+            try:
+                import torch
+                torch.mps.empty_cache()
+            except Exception:
+                pass
+
+    def _drop_metal(self):
+        self.stop_warming()
+        for h in (self.metal, self._pending):
+            if h is not None:
+                h.close(wait=False)
+        self.metal = self._pending = None
+
+    def _run_metal(self, audio, sr, language=None):
+        lang = language or CFG.get("language", "auto")
+        mode = CFG.get("transcript_mode", "clean")
+        try:
+            return self.metal.transcribe(to_16k(audio, sr), mode if mode in ("clean", "verbatim") else "clean",
+                                         lang if lang in T2_LANGUAGES else "auto")
+        except Exception as e:
+            note_metal_broken(e)
+            self._drop_metal()
+            self._load_torch("transcribe2")
+            return self._run(audio, sr, language)
+
+    def start_warming(self):
+        """While someone talks: the GPU lowers its clocks when idle, and keeping them up makes the
+        text come back several times faster when they stop (cohere-metal's README)."""
+        helper = self.metal
+        if helper is None or self._warming is not None:
+            return
+        stop = threading.Event()
+        self._warming = stop
+
+        def run():
+            end = time.time() + self.WARM_FOR
+            while not stop.wait(self.WARM_EVERY) and time.time() < end:
+                if not helper.warm():
+                    return
+        threading.Thread(target=run, daemon=True, name="metal-warm").start()
+
+    def stop_warming(self):
+        stop, self._warming = self._warming, None
+        if stop is not None:
+            stop.set()
+
+    def close(self):
+        """This engine is being replaced: stop babel-metal right away (it may be stuck)."""
+        self._closed = True
+        self._drop_metal()
+
+    # ---- PyTorch
+    def _load_torch(self, kind):
+        import torch
         wanted = CFG.get("device", "auto")
         candidates = ["mps", "cpu"] if wanted == "auto" else [wanted]
         if "mps" in candidates and not torch.backends.mps.is_available():
@@ -355,7 +729,7 @@ class Engine:
                 t0 = time.time()
                 loader(dev, dtype)
                 # Warm-up so the first real dictation isn't slow.
-                self.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), SAMPLE_RATE)
+                self._run(np.zeros(SAMPLE_RATE, dtype=np.float32), SAMPLE_RATE)
                 self.device, self.kind = dev, kind
                 log.info("Model %s ready on %s (%s) in %.1fs", kind, dev, dtype, time.time() - t0)
                 return
@@ -416,6 +790,9 @@ class Engine:
         return self.processor.batch_decode(out.sequences, skip_special_tokens=True)[0].strip()
 
     def transcribe(self, audio, sr, language=None):
+        self.stop_warming()
+        if self._pending is not None and self.kind == "transcribe2":
+            self._use_metal(self._pending)
         if language:
             return self._run(audio, sr, language)
         return self._run(audio, sr)
@@ -1969,6 +2346,9 @@ class Dictation:
         self.q = queue.Queue()
         for item in carry:
             self.q.put(item)
+        old_engine = getattr(self, "engine", None)
+        if old_engine is not None:
+            old_engine.close()
         self.engine = Engine()
         self.press_at = None
         self.busy_since = None
@@ -2154,7 +2534,7 @@ class Dictation:
         self.state, self.status = state, status
 
     def refresh_idle_status(self):
-        dev = "GPU" if self.engine.device == "mps" else "CPU"
+        dev = {"metal": "GPU, fast engine", "mps": "GPU"}.get(self.engine.device, "CPU")
         self._set("idle", f"Hold {hotkey_name(short=True)} to dictate · {dev}")
 
     def _worker(self, gen, q, engine):
@@ -2202,6 +2582,7 @@ class Dictation:
                         self.audio_stale = False
                         reset_audio()
                     self.recorder.start()
+                    engine.start_warming()
                     self._set("recording", f"Listening… release {hotkey_name(short=True)} to finish")
                     play("Tink")
                     self.ducker.duck()
@@ -2228,6 +2609,7 @@ class Dictation:
                         self.ping_sent = None
                         self.next_ping = time.time() + 60
                 elif cmd in ("cancel", "cancel_esc") and self.state == "recording":
+                    engine.stop_warming()
                     self.recorder.stop()
                     self.ducker.restore()
                     self.cancel_note = ("Cancelled - nothing was typed" if cmd == "cancel_esc" else
@@ -3812,6 +4194,7 @@ const SETTINGS = [
   {k:'transcript_mode', label:'Filler words', hint:'Transcribe 2 Nano.', type:'select', opts:[['clean','Leave out “uh” and repeats'],['verbatim','Keep everything as spoken']]},
  ]},
  {group:'Advanced', items:[
+  {k:'fast_engine', label:'Fast engine', hint:'Runs Transcribe 2 Nano on Metal kernels written for Apple’s GPUs: the same text, several times faster, less memory. Needs macOS 26. Gets its model ready by itself the first time (a minute or two, about 1 GB).', type:'toggle', restart:true},
   {k:'device', label:'Run the speech model on', type:'select', restart:true, opts:[['auto','Automatic'],['mps','Graphics chip (faster)'],['cpu','Processor']]},
   {k:'min_hold_seconds', label:'Ignore shortcut taps shorter than', type:'select', opts:[[0.2,'0.2 seconds'],[0.3,'0.3 seconds'],[0.5,'0.5 seconds']]},
  ]},
@@ -5811,7 +6194,7 @@ def selftest():
     """Used by the installer: load the model and transcribe some silence."""
     print("Loading model (first time can take a minute)…", flush=True)
     t0 = time.time()
-    e = Engine()
+    e = Engine(allow_metal=False)   # checks the PyTorch engine, which Babel always falls back on
     e.load()
     print(f"OK - model runs on {e.device.upper()}, loaded in {time.time() - t0:.1f}s", flush=True)
     t0 = time.time()

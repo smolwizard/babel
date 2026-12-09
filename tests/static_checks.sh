@@ -61,5 +61,20 @@ if missing:
 print("  ok   every setting on screen has a default")
 PY
 
+# The fast engine: babel-metal (Package.swift) and the export.py next to it must come from the
+# same cohere-metal commit, or Babel could export a model the program can't read.
+pinned="$(grep -o 'revision: "[0-9a-f]*"' "${ROOT}/app/metal/Package.swift" | cut -d'"' -f2)"
+if [[ -n "${pinned}" && "${pinned}" == "$(cat "${ROOT}/app/metal/REVISION")" && "${#pinned}" == 40 ]]; then
+  echo "  ok   app/metal pins one cohere-metal commit"
+else
+  echo "  FAIL app/metal/Package.swift and app/metal/REVISION pin different commits"; failed=1
+fi
+if python3 -I -c 'import sys, py_compile; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' \
+     "${ROOT}/app/metal/export.py" "${T}/export.pyc"; then
+  echo "  ok   app/metal/export.py compiles"
+else
+  echo "  FAIL app/metal/export.py compiles"; failed=1
+fi
+
 [[ "${failed}" == 0 ]] && echo "all static checks passed"
 exit "${failed}"

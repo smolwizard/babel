@@ -30,6 +30,7 @@ b.play = lambda n: None
 mode = {"load": "ok", "run": "ok"}
 class FakeEngine:
     def __init__(s): s.device = "mps"; s.loads = 0
+    close = start_warming = stop_warming = lambda s: None   # the fast engine's hooks
     def load(s):
         s.loads += 1
         if mode["load"] == "fail": raise RuntimeError("no GPU")

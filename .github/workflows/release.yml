@@ -16,7 +16,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  metal:
+    uses: ./.github/workflows/metal-engine.yml
+
   release:
+    needs: metal
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,12 +35,25 @@ jobs:
           bash tests/static_checks.sh
           python3 -I tests/features_test.py
           python3 -I tests/meetings_test.py
+          python3 -I tests/metal_engine_test.py
           node tests/history_lib_test.js
           node tests/popover_smoke_test.js
+
+      - name: Get the fast engine (built on a Mac by the metal job)
+        uses: actions/download-artifact@v4
+        with:
+          name: babel-metal
+          path: ${{ runner.temp }}/metal-artifact
+
+      - name: Unpack the fast engine
+        run: |
+          mkdir -p "${RUNNER_TEMP}/metal"
+          tar -xzf "${RUNNER_TEMP}/metal-artifact/babel-metal.tar.gz" -C "${RUNNER_TEMP}/metal"
 
       - name: Build and sign
         env:
           BABEL_SIGNING_KEY: ${{ secrets.BABEL_SIGNING_KEY }}
+          BABEL_METAL_DIR: ${{ runner.temp }}/metal
         run: bash .github/build-release.sh "${GITHUB_REF_NAME}" dist
 
       - name: Publish the release

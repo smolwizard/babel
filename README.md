@@ -8,6 +8,9 @@ anywhere. Every dictation goes into a history you can search, browse by day and 
 
 - **Speech model:** Cohere Transcribe 2 Nano (14 languages) by default, Underdog Bark 3.0 as
   an alternative.
+- **Fast engine:** on macOS 26, Transcribe 2 Nano runs on hand-written Metal kernels
+  ([cohere-metal](https://github.com/BradleyFarquharson/cohere-metal)): the same text,
+  several times faster than PyTorch, with less memory. Older macOS uses PyTorch.
 - **Needs:** a Mac with Apple silicon (M1 or newer), macOS 13 or later, and a few GB of disk
   for the speech engine.
 
@@ -109,6 +112,8 @@ Everything stays on your Mac, in `~/.babel`:
   them again. Change it under Settings › Recordings, from "Don't keep them" to "Until I
   delete them".
 - `config.json`: your settings. `babel.log` is the log, for when something goes wrong.
+- `model-metal/`: Transcribe 2 Nano prepared for the fast engine (about 1 GB, made once on
+  your Mac from the model you already have; `model-metal.log` says how that went).
 - `meetings/`: a meeting while it's being transcribed (saved to your history if Babel stops
   mid-call). `model-speakers/`: the speaker model, downloaded on your first meeting.
 
@@ -156,10 +161,11 @@ Settings › Updates and the About line show the build, e.g. `3.5 (a1b2c3d on so
 | `app/launcher.m` | The real executable of `Babel.app` (Objective-C). Loads the private Python and runs `~/.babel/app/babel.py`, or shows the first-run setup window. |
 | `app/babel.py` | The whole app: hotkey, recording, transcription, typing, menu bar UI (HTML in WebKit), settings, updater. |
 | `app/setup.sh` | Downloads uv, Python 3.11, PyTorch and friends, and the model into `~/.babel`. |
+| `app/metal/` | The fast engine: `babel-metal`, a small Swift program on [cohere-metal](https://github.com/BradleyFarquharson/cohere-metal) (MIT, pinned in `REVISION`), which keeps the model on the GPU and answers Babel over a pipe. GitHub Actions builds it on a Mac for each release (`.github/workflows/metal-engine.yml`); a clone without it uses PyTorch. `export.py` (cohere-metal's, unchanged) prepares the model for it. Off under Settings › Advanced › Fast engine. |
 | `app/update.sh` | Updates from the git checkout in `~/.babel/app/source-dir` (your Mac) or from a signed release feed (`~/.babel/app/feed.conf`), then runs `install.sh --code-only`. `--check` only looks. |
 | `uninstall.sh` | Removes Babel and all its data. |
 | `app/release-key.pub` | The public key Babel uses to check signed releases before it installs them. |
-| `tests/` | Checks that run on Linux too: `static_checks.sh`, `updater_py_test.py`, `recovery_test.py` (the speech engine restarts itself when it hangs or breaks), `updater_test.sh` (git updates against a fake GitHub), `features_test.py` (hands-free, Esc, retry, the Dictionary and Snippets, the history store, kept recordings), `history_lib_test.js` (search, stats and the calendar maths, with a speed test on 100,000 dictations), `popover_smoke_test.js` (runs the menu bar window and the calendar window against a fake page). |
+| `tests/` | Checks that run on Linux too: `static_checks.sh`, `updater_py_test.py`, `recovery_test.py` (the speech engine restarts itself when it hangs or breaks), `updater_test.sh` (git updates against a fake GitHub), `features_test.py` (hands-free, Esc, retry, the Dictionary and Snippets, the history store, kept recordings), `history_lib_test.js` (search, stats and the calendar maths, with a speed test on 100,000 dictations), `popover_smoke_test.js` (runs the menu bar window and the calendar window against a fake page), `metal_engine_test.py` (Babel's side of the fast engine against a stand-in `babel-metal`: falling back on PyTorch, preparing its model, switching over). |
 
 The code lives outside the app bundle (in `~/.babel/app`) on purpose: the bundle's
 signature stays the same, so macOS keeps Babel's Microphone and Accessibility permissions
