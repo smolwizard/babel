@@ -1,0 +1,25 @@
+How to install Babel
+
+1. Unzip Babel.zip in your Downloads folder (double-click it).
+2. Open Terminal (press Cmd+Space, type Terminal, press Return).
+3. Paste this line and press Return:
+
+   cd ~/Downloads/Babel && bash install.sh
+
+4. If a window asks to install Apple's "Command Line Tools", click Install.
+   The installer waits for it and then continues by itself.
+5. Wait while it downloads the speech engine (5-15 minutes). Babel opens
+   by itself when it's done.
+6. Allow the Microphone when asked, and turn on Babel under
+   System Settings > Privacy & Security > Accessibility.
+
+Then hold fn, talk, and let go. Change the key in Babel > Settings.
+
+Needs a Mac with Apple silicon (M1 or newer) and macOS 13 or later.
+
+Updates:    Babel updates itself from its GitHub releases
+            (github.com/smolwizard/babel/releases). Each update is checked
+            against Babel's signature before it's installed. It shows
+            "Update available" in Settings > Updates and in the menu bar.
+Repair:     cd ~/Downloads/Babel && bash install.sh --repair
+Uninstall:  cd ~/Downloads/Babel && bash uninstall.sh   (deletes your history too)
