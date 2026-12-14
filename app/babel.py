@@ -25,7 +25,7 @@ import uuid
 from pathlib import Path
 
 APP_NAME = "Babel"
-APP_VERSION = "3.10"
+APP_VERSION = "3.10.1"
 BUNDLE_ID = "com.local.babel"
 APP_HOME = Path(os.environ.get("BABEL_HOME", Path.home() / ".babel"))
 MODEL_DIR = APP_HOME / "model"                  # Underdog Bark 3.0

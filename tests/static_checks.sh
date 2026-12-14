@@ -75,6 +75,17 @@ if python3 -I -c 'import sys, py_compile; py_compile.compile(sys.argv[1], cfile=
 else
   echo "  FAIL app/metal/export.py compiles"; failed=1
 fi
+# A Mac that never came ("not acquired") reaches the jobs after it as a failure, not a cancel: the
+# fallback build must go by what the build said (its outputs), or it's skipped (3.10 shipped without
+# the fast engine that way).
+wf="${ROOT}/.github/workflows/metal-engine.yml"
+if grep -q "result == 'cancelled'" "${wf}"; then
+  echo "  FAIL metal-engine.yml decides on a cancelled job (a Mac that never came counts as failed)"; failed=1
+elif grep -q "needs.arm.outputs.built != 'yes' && needs.arm.outputs.failed != 'yes'" "${wf}"; then
+  echo "  ok   the fast engine's fallback build runs when the first Mac built nothing"
+else
+  echo "  FAIL metal-engine.yml: no fallback build when the first Mac built nothing"; failed=1
+fi
 
 [[ "${failed}" == 0 ]] && echo "all static checks passed"
 exit "${failed}"
