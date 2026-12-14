@@ -87,7 +87,7 @@ run('status and history arrive', () => window.barkUpdate({status, history}));
 const list = ids.list;
 const rows = list.querySelectorAll('.row');
 ok(rows.length === 3, 'three rows, newest first (' + rows.length + ')');
-ok(rows[0].classList.contains('failed') && rows[0].textContent.includes('Transcription failed'), 'a failed one says so');
+ok(rows[0].classList.contains('failed') && rows[0].textContent.includes('Not transcribed'), 'a failed one says so');
 ok(list.innerHTML.includes('&lt;b&gt;') || list.textContent.includes('<b>now</b>'), 'dictated text is never HTML');
 ok(list.textContent.includes('Transcribed again (en)'), 'a second transcript is offered');
 run('search', () => { ids.q.value = 'dentsit'; ids.q.fire('input'); });
@@ -109,8 +109,13 @@ run('play and transcribe again', () => {
   const sel = r.querySelectorAll('select')[0]; sel.value = 'de'; sel.fire('change');
 });
 ok(posted.some(p => p.action === 'play' && p.id === 'a1') && posted.some(p => p.action === 'redo' && p.id === 'a1' && p.language === 'de'), 'play and redo are sent');
-run('retry a failed one', () => list.querySelectorAll('.row')[0].querySelectorAll('.btn').find(b => b.textContent === 'Retry').click());
-ok(posted.some(p => p.action === 'redo' && p.id === 'a3'), 'retry is sent');
+run('transcribe a failed one', () => list.querySelectorAll('.row')[0].querySelectorAll('.btn').find(b => b.textContent === 'Transcribe').click());
+ok(posted.some(p => p.action === 'redo' && p.id === 'a3'), 'Transcribe is sent for a failed one');
+run('transcribe one again', () => {
+  const r = list.querySelectorAll('.row').find(x => x.textContent.includes('Book the'));
+  r.querySelectorAll('.btn').find(b => b.textContent === 'Transcribe again').click();
+});
+ok(posted.some(p => p.action === 'redo' && p.id === 'a1' && !p.language), 'Transcribe again is sent (same language)');
 run('delete needs two clicks', () => {
   const del = list.querySelectorAll('.row')[0].querySelectorAll('.btn').find(b => b.textContent === 'Delete');
   del.click(); del.click();

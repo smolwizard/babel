@@ -7,14 +7,12 @@ your history. Runs Cohere Transcribe 2 Nano (or Underdog Bark 3.0) fully on your
 """
 import copy
 import datetime as dt
-import gc
 import hashlib
 import json
 import logging
 import os
 import queue
 import re
-import select
 import shutil
 import subprocess
 import sys
@@ -25,17 +23,16 @@ import uuid
 from pathlib import Path
 
 APP_NAME = "Babel"
-APP_VERSION = "3.8"
+APP_VERSION = "3.9"
 BUNDLE_ID = "com.local.babel"
 APP_HOME = Path(os.environ.get("BABEL_HOME", Path.home() / ".babel"))
 MODEL_DIR = APP_HOME / "model"                  # Underdog Bark 3.0
 T2_MODEL_DIR = APP_HOME / "model-transcribe2"   # Cohere Transcribe 2 Nano
-METAL_DIR = Path(__file__).resolve().parent / "metal"  # the fast engine (babel-metal), from the release
-METAL_MODEL_DIR = APP_HOME / "model-metal"     # Transcribe 2 Nano exported for it, made on this Mac
 LOG_FILE = APP_HOME / "babel.log"
 CONFIG_FILE = APP_HOME / "config.json"
 HISTORY_FILE = APP_HOME / "history.jsonl"
 AUDIO_DIR = APP_HOME / "audio"                  # recordings kept for replay / transcribe again
+UNSAVED_DIR = AUDIO_DIR / "unsaved"             # a dictation while you speak, until its text is saved
 MEETINGS_DIR = APP_HOME / "meetings"            # a meeting while it runs (recovered after a crash)
 SPEAKER_MODEL_DIR = APP_HOME / "model-speakers"  # pyannote community-1, downloaded on first use
 TIMELINE_HTML = APP_HOME / "timeline.html"
@@ -46,7 +43,6 @@ DEFAULTS = {
     "language": "auto",          # Transcribe 2 only: auto (detects it) or a code like "en", "de"
     "transcript_mode": "clean",  # Transcribe 2 only: clean (drops "uh", repeats) | verbatim
     "device": "auto",            # auto (Apple GPU, falls back to CPU) | mps | cpu
-    "fast_engine": True,         # Transcribe 2 on Metal kernels (macOS 26+), PyTorch when it can't
     "delivery": "auto",          # auto: type into the text field, toast if none | type | popup
     "insert_method": "type",     # type: types the text (no clipboard, no menu flash) | paste: Cmd+V
     "min_hold_seconds": 0.3,     # shorter fn taps are ignored
@@ -327,389 +323,20 @@ def to_16k(audio, sr):
     return wave
 
 
-# --------------------------------------------------------------------------- fast engine
-# Transcribe 2 Nano on cohere-metal's hand-written Metal kernels (MIT, app/metal): the same accuracy
-# as PyTorch, several times faster, and much less memory. It needs macOS 26 and babel-metal, which
-# the GitHub releases bring (built on a Mac by .github/workflows/metal-engine.yml). The model is
-# exported for it once, in the background, from Babel's own copy with the PyTorch Babel already has
-# (app/metal/export.py, unchanged from the pinned cohere-metal commit). Until that is done, and
-# whenever any of it is missing or fails, Babel uses the PyTorch engine as before.
-METAL_FAILED = APP_HOME / "model-metal.failed"   # the export failed for this engine + model: don't retry
-METAL_EXPORT_LOG = APP_HOME / "model-metal.log"
-_metal_lock = threading.Lock()
-_metal_export = {"thread": None}
-_metal_broken = {}    # why it couldn't start, for the rest of this run of Babel
-
-
-class MetalError(RuntimeError):
-    def __init__(self, message, code=""):
-        super().__init__(message)
-        self.code = code
-
-
-_macos = {}
-
-
-def macos_major():
-    """The macOS major version (26 for Tahoe); 0 if unknown. sw_vers, because Python's own answer
-    can be "16" on macOS 26 for programs built with an older SDK."""
-    if "major" not in _macos:
-        try:
-            out = subprocess.run(["/usr/bin/sw_vers", "-productVersion"], capture_output=True,
-                                 text=True, timeout=5).stdout
-            _macos["major"] = int(out.strip().split(".")[0])
-        except Exception:
-            _macos["major"] = 0
-    return _macos["major"]
-
-
-def apple_silicon():
-    return sys.platform == "darwin" and os.uname().machine == "arm64"
-
-
-def metal_stamp():
-    """What the exported model is made from: the engine's commit and the model's revision."""
-    try:
-        rev = (METAL_DIR / "REVISION").read_text().strip()
-        model = (T2_MODEL_DIR / "REVISION").read_text().strip()
-    except OSError:
-        return None
-    return f"cohere-metal {rev}\nmodel {model}\n" if rev and model else None
-
-
-def metal_unavailable():
-    """Why the fast engine can't be used, or "" if it can (its model may still need exporting)."""
-    if not CFG.get("fast_engine", True):
-        return "switched off in Settings"
-    if CFG.get("device") == "cpu":
-        return "the speech model is set to run on the processor"
-    if not apple_silicon():
-        return "it needs a Mac with Apple silicon"
-    if not (METAL_DIR / "babel-metal").is_file():
-        return "this copy of Babel doesn't include it (the GitHub releases do)"
-    if macos_major() < 26:
-        return "it needs macOS 26 or later"
-    if metal_stamp() is None:
-        return "the speech model has no recorded revision"
-    return _metal_broken.get("why", "")
-
-
-def note_metal_broken(error):
-    _metal_broken["why"] = f"it stopped working ({error})"
-    log.warning("Fast engine: %s - using PyTorch until Babel restarts", error)
-
-
-def metal_model_ready():
-    try:
-        return ((METAL_MODEL_DIR / "BUILT").read_text() == metal_stamp()
-                and (METAL_MODEL_DIR / "weights.bin").is_file() and (METAL_MODEL_DIR / "index.json").is_file())
-    except OSError:
-        return False
-
-
-def start_metal_export():
-    """Exports the model for the fast engine in the background. Returns the thread doing it, or None
-    if it failed before for this engine and model (a new release tries again)."""
-    with _metal_lock:
-        t = _metal_export["thread"]
-        if t is not None and t.is_alive():
-            return t
-        stamp = metal_stamp()
-        try:
-            if stamp is None or METAL_FAILED.read_text() == stamp:
-                return None
-        except OSError:
-            pass
-        t = threading.Thread(target=_export_metal_model, args=(stamp,), daemon=True, name="metal-export")
-        _metal_export["thread"] = t
-        t.start()
-        return t
-
-
-def _pid_alive(pid):
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except OSError:
-        return True
-
-
-def _export_metal_model(stamp):
-    # Its own folder per run of Babel: an export left running by a Babel that quit can't
-    # write into this one. Leftovers are removed once the Babel that made them is gone.
-    tmp = APP_HOME / f"model-metal.export-{os.getpid()}"
-    py = APP_HOME / "runtime" / "venv" / "bin" / "python"
-    t0 = time.time()
-    try:
-        for old in APP_HOME.glob("model-metal.export-*"):
-            suffix = old.name.rsplit("-", 1)[-1]
-            if old != tmp and (not suffix.isdigit() or not _pid_alive(int(suffix))):
-                shutil.rmtree(old, ignore_errors=True)
-        if shutil.disk_usage(APP_HOME).free < 3 * 2**30:
-            log.warning("Fast engine: less than 3 GB free, so its model (about 1 GB) isn't prepared yet")
-            return   # tried again at the next start
-        shutil.rmtree(tmp, ignore_errors=True)
-        log.info("Fast engine: preparing the speech model for it (once, a minute or two)")
-        env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", PYTHONUNBUFFERED="1")
-        with open(METAL_EXPORT_LOG, "w") as out:
-            r = subprocess.run(["/usr/bin/nice", "-n", "10", str(py), "-I", str(METAL_DIR / "export.py"),
-                                "--model-dir", str(T2_MODEL_DIR), "--out", str(tmp), "--skip-alignment"],
-                               stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                               env=env, timeout=3600)
-        if r.returncode != 0 or not (tmp / "weights.bin").is_file() or not (tmp / "index.json").is_file():
-            raise RuntimeError(f"export.py exited with code {r.returncode} (see {METAL_EXPORT_LOG.name})")
-        (tmp / "BUILT").write_text(stamp)
-        shutil.rmtree(METAL_MODEL_DIR, ignore_errors=True)
-        tmp.rename(METAL_MODEL_DIR)
-        log.info("Fast engine: model ready in %.0fs", time.time() - t0)
-    except Exception:
-        log.exception("Fast engine: preparing its model failed - Babel keeps using PyTorch")
-        shutil.rmtree(tmp, ignore_errors=True)
-        try:
-            METAL_FAILED.write_text(stamp)
-        except OSError:
-            pass
-
-
-def f32le(audio):
-    """Samples as little-endian float32 bytes, and how many there are."""
-    if hasattr(audio, "dtype"):
-        a = np.ascontiguousarray(audio, dtype="<f4")
-        return a.tobytes(), int(a.size)
-    import array
-    a = array.array("f", (float(x) for x in audio))
-    if sys.byteorder != "little":
-        a.byteswap()
-    return a.tobytes(), len(a)
-
-
-class MetalHelper:
-    """babel-metal, started once and kept: it holds the model on the GPU and answers one request at a
-    time over a pipe (the protocol is described in app/metal/Sources/babel-metal/main.swift)."""
-
-    START_TIMEOUT = 180   # the first start compiles the kernels for this GPU
-
-    def __init__(self, exe, model_dir, timeout=None):
-        t0 = time.time()
-        self.lock = threading.Lock()
-        self.buf = b""
-        self.err = open(APP_HOME / "babel-metal.log", "ab")
-        self.proc = subprocess.Popen([str(exe), str(model_dir)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=self.err, bufsize=0, close_fds=True)
-        try:
-            hello = self._reply(timeout or self.START_TIMEOUT)
-        except Exception:
-            self.close(wait=False)
-            raise
-        if not hello.get("ready"):
-            self.close()
-            raise MetalError(hello.get("error") or "it didn't start", hello.get("code", ""))
-        self.info = hello
-        self.seconds = time.time() - t0
-
-    def _reply(self, timeout=None):
-        fd = self.proc.stdout.fileno()
-        deadline = None if timeout is None else time.time() + timeout
-        while b"\n" not in self.buf:
-            if deadline is not None:
-                left = deadline - time.time()
-                if left <= 0:
-                    raise MetalError("no answer in time", "timeout")
-                if not select.select([fd], [], [], left)[0]:
-                    continue
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                raise MetalError(f"it stopped (exit code {self.proc.poll()})", "stopped")
-            self.buf += chunk
-        line, self.buf = self.buf.split(b"\n", 1)
-        return json.loads(line.decode("utf-8"))
-
-    def _send(self, data):
-        fd = self.proc.stdin.fileno()
-        view = memoryview(data)
-        while view:
-            view = view[os.write(fd, view):]
-
-    def transcribe(self, audio, mode="clean", language="auto"):
-        data, n = f32le(audio)
-        head = json.dumps({"op": "transcribe", "n": n, "mode": mode, "language": language}).encode() + b"\n"
-        with self.lock:
-            self._send(head + data)
-            reply = self._reply()
-        if "error" in reply:
-            raise MetalError(reply["error"], "transcribe")
-        return (reply.get("text") or "").strip()
-
-    def warm(self):
-        """Runs the model on a moment of silence to keep the GPU clocks up. Skipped while it's busy."""
-        if not self.lock.acquire(blocking=False):
-            return True
-        try:
-            self._send(b'{"op":"warm"}\n')
-            return "error" not in self._reply(timeout=10)
-        except Exception:
-            self.close(wait=False)   # a late answer would be read as the next transcription's
-            return False
-        finally:
-            self.lock.release()
-
-    def alive(self):
-        return self.proc.poll() is None
-
-    def close(self, wait=True):
-        p = self.proc
-        try:
-            p.stdin.close()      # it quits when its input ends
-        except Exception:
-            pass
-        try:
-            if not wait:
-                raise subprocess.TimeoutExpired(p.args, 0)
-            p.wait(timeout=2)
-        except Exception:
-            try:
-                p.kill()
-            except Exception:
-                pass
-            threading.Thread(target=p.wait, daemon=True).start()
-        try:
-            self.err.close()
-        except Exception:
-            pass
-
-
 class Engine:
     """Keeps the speech model loaded so every dictation is fast."""
 
     PAD_SECONDS = 0.25  # Bark: silence before the audio - the setting the model was evaluated with
 
-    WARM_EVERY = 0.2   # fast engine: keep the GPU clocks up this often while someone talks…
-    WARM_FOR = 120     # …for at most this long
-
-    def __init__(self, allow_metal=True):
+    def __init__(self):
         self.model = None
         self.device = None
         self.processor = None
         self.kind = None
-        self.allow_metal = allow_metal
-        self.metal = None       # MetalHelper while the fast engine is in use
-        self._pending = None    # one started in the background, taken over by the next transcription
-        self._closed = False
-        self._warming = None
 
     def load(self):
-        kind = wanted_model()
-        self._drop_metal()
-        if kind == "transcribe2" and self.allow_metal and self._start_metal():
-            return
-        self._load_torch(kind)
-        if kind == "transcribe2" and self.allow_metal and not metal_unavailable():
-            # Its model is being prepared: switch over when it's done, without a restart.
-            threading.Thread(target=self._metal_when_ready, daemon=True, name="metal-wait").start()
-
-    # ---- the fast engine (see MetalHelper)
-    def _start_metal(self):
-        why = metal_unavailable()
-        if why:
-            log.info("Fast engine not used: %s", why)
-            return False
-        if not metal_model_ready():
-            if start_metal_export() is None:
-                log.info("Fast engine not used: preparing its model failed before (see %s)", METAL_EXPORT_LOG.name)
-            return False
-        try:
-            helper = MetalHelper(METAL_DIR / "babel-metal", METAL_MODEL_DIR)
-        except Exception as e:
-            note_metal_broken(e)
-            return False
-        self._use_metal(helper)
-        return True
-
-    def _metal_when_ready(self):
-        if not metal_model_ready():
-            t = start_metal_export()
-            if t is None:
-                return
-            t.join()
-            if not metal_model_ready():
-                return
-        if self._closed or self.metal is not None:
-            return
-        try:
-            helper = MetalHelper(METAL_DIR / "babel-metal", METAL_MODEL_DIR)
-        except Exception as e:
-            note_metal_broken(e)
-            return
-        if self._closed:
-            helper.close()
-            return
-        self._pending = helper
-
-    def _use_metal(self, helper):
-        self.metal, self._pending = helper, None
-        self.device, self.kind = "metal", "transcribe2"
-        self._run = self._run_metal
-        log.info("Model transcribe2 ready on the fast engine (%s, %s) in %.1fs",
-                 helper.info.get("gpu", "GPU"), helper.info.get("profile", "?"), helper.seconds)
-        if self.model is not None:   # PyTorch's copy isn't needed any more: give the memory back
-            self.model = self.processor = None
-            gc.collect()
-            try:
-                import torch
-                torch.mps.empty_cache()
-            except Exception:
-                pass
-
-    def _drop_metal(self):
-        self.stop_warming()
-        for h in (self.metal, self._pending):
-            if h is not None:
-                h.close(wait=False)
-        self.metal = self._pending = None
-
-    def _run_metal(self, audio, sr, language=None):
-        lang = language or CFG.get("language", "auto")
-        mode = CFG.get("transcript_mode", "clean")
-        try:
-            return self.metal.transcribe(to_16k(audio, sr), mode if mode in ("clean", "verbatim") else "clean",
-                                         lang if lang in T2_LANGUAGES else "auto")
-        except Exception as e:
-            note_metal_broken(e)
-            self._drop_metal()
-            self._load_torch("transcribe2")
-            return self._run(audio, sr, language)
-
-    def start_warming(self):
-        """While someone talks: the GPU lowers its clocks when idle, and keeping them up makes the
-        text come back several times faster when they stop (cohere-metal's README)."""
-        helper = self.metal
-        if helper is None or self._warming is not None:
-            return
-        stop = threading.Event()
-        self._warming = stop
-
-        def run():
-            end = time.time() + self.WARM_FOR
-            while not stop.wait(self.WARM_EVERY) and time.time() < end:
-                if not helper.warm():
-                    return
-        threading.Thread(target=run, daemon=True, name="metal-warm").start()
-
-    def stop_warming(self):
-        stop, self._warming = self._warming, None
-        if stop is not None:
-            stop.set()
-
-    def close(self):
-        """This engine is being replaced: stop babel-metal right away (it may be stuck)."""
-        self._closed = True
-        self._drop_metal()
-
-    # ---- PyTorch
-    def _load_torch(self, kind):
         import torch
+        kind = wanted_model()
         wanted = CFG.get("device", "auto")
         candidates = ["mps", "cpu"] if wanted == "auto" else [wanted]
         if "mps" in candidates and not torch.backends.mps.is_available():
@@ -729,7 +356,7 @@ class Engine:
                 t0 = time.time()
                 loader(dev, dtype)
                 # Warm-up so the first real dictation isn't slow.
-                self._run(np.zeros(SAMPLE_RATE, dtype=np.float32), SAMPLE_RATE)
+                self.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), SAMPLE_RATE)
                 self.device, self.kind = dev, kind
                 log.info("Model %s ready on %s (%s) in %.1fs", kind, dev, dtype, time.time() - t0)
                 return
@@ -790,24 +417,48 @@ class Engine:
         return self.processor.batch_decode(out.sequences, skip_special_tokens=True)[0].strip()
 
     def transcribe(self, audio, sr, language=None):
-        self.stop_warming()
-        if self._pending is not None and self.kind == "transcribe2":
-            self._use_metal(self._pending)
         if language:
             return self._run(audio, sr, language)
         return self._run(audio, sr)
 
 
 # --------------------------------------------------------------------------- audio
+def bounded(fn, seconds, what):
+    """Run fn on its own thread and wait at most `seconds` for it. Core Audio can hang (a
+    stream that won't stop after a long recording, a microphone that went away): a hung call
+    must never take the dictation worker with it. Returns fn's result, raises what fn raised,
+    or TimeoutError if it didn't finish in time (it's left behind on its thread)."""
+    box = {}
+
+    def run():
+        try:
+            box["value"] = fn()
+        except BaseException as e:      # handed to the caller
+            box["error"] = e
+    t = threading.Thread(target=run, daemon=True, name=f"babel: {what}")
+    t.start()
+    t.join(seconds)
+    if t.is_alive():
+        log.warning("%s didn't finish in %.0fs - left behind", what, seconds)
+        raise TimeoutError(f"{what} didn't respond")
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
 def reset_audio():
     """Restart the audio system so it sees the current microphone. Needed after
     sleep, or when the mic changes (AirPods connected, display unplugged…)."""
-    try:
+    def go():
         sd._terminate()
         sd._initialize()
+    try:
+        bounded(go, 5, "Resetting the audio system")
         log.info("Audio system reset")
+        return True
     except Exception:
         log.exception("Audio reset failed")
+        return False
 
 
 def input_device_names():
@@ -834,7 +485,11 @@ def chosen_input_device():
 
 
 class Recorder:
+    """The microphone, for one dictation. Opening and closing it are bounded (see bounded()),
+    and what it hears can be written to disk as it comes in (Spool)."""
     SOUND_LEVEL = 0.01   # peak above this counts as sound (hands-free stops after long silence)
+    OPEN_SECONDS = 3.0
+    CLOSE_SECONDS = 2.0
 
     def __init__(self):
         self.stream = None
@@ -845,8 +500,14 @@ class Recorder:
         self.restarted = False
         self.last_sound = 0.0
         self.device_missing = False
+        self.closed = False
+        self.close_hung = False          # the stream didn't stop: the audio system needs a reset
+        self.spool = None
+        self._opening = None
 
     def _callback(self, indata, frames, t, status):
+        if self.closed:
+            return
         self.callbacks += 1
         chunk = indata[:, 0].copy()
         self.chunks.append(chunk)
@@ -856,42 +517,75 @@ class Recorder:
         except Exception:
             pass
 
-    def _open(self):
+    def _make_stream(self):
         device, self.device_missing = chosen_input_device()
         if self.device_missing:
             log.warning("Microphone %r isn't connected - using the default one", CFG.get("input_device"))
         try:
             self.rate = SAMPLE_RATE
-            self.stream = sd.InputStream(samplerate=self.rate, channels=1, device=device,
-                                         dtype="float32", callback=self._callback)
+            return sd.InputStream(samplerate=self.rate, channels=1, device=device,
+                                  dtype="float32", callback=self._callback)
         except Exception:
             # Mic doesn't do 16 kHz: record at its native rate, the model resamples.
             info = sd.query_devices(device) if device is not None else sd.query_devices(kind="input")
             self.rate = int(info["default_samplerate"])
-            self.stream = sd.InputStream(samplerate=self.rate, channels=1, device=device,
-                                         dtype="float32", callback=self._callback)
-        self.stream.start()
+            return sd.InputStream(samplerate=self.rate, channels=1, device=device,
+                                  dtype="float32", callback=self._callback)
+
+    def _open(self):
+        token = object()
+        self._opening = token
+
+        def go():
+            stream = self._make_stream()
+            stream.start()
+            if self._opening is not token:
+                # We stopped waiting for it: don't leave a microphone running nobody listens to.
+                try:
+                    stream.stop()
+                    stream.close()
+                except Exception:
+                    pass
+                return None
+            return stream
+        try:
+            self.stream = bounded(go, self.OPEN_SECONDS, "Opening the microphone")
+        except TimeoutError:
+            self._opening = None
+            raise
 
     def _close(self):
-        if self.stream is not None:
-            try:
-                self.stream.stop()
-                self.stream.close()
-            except Exception:
-                pass
-            self.stream = None
+        stream, self.stream = self.stream, None
+        if stream is None:
+            return True
+
+        def go():
+            stream.stop()
+            stream.close()
+        try:
+            bounded(go, self.CLOSE_SECONDS, "Stopping the microphone")
+        except TimeoutError:
+            self.close_hung = True
+            return False
+        except Exception:
+            pass
+        return True
 
     def start(self):
         self.chunks = []
         self.callbacks = 0
         self.restarted = False
+        self.closed = False
         self.last_sound = time.time()
         try:
             self._open()
+        except TimeoutError:
+            raise                 # wedged: trying again would only hang again
         except Exception:
             log.warning("Microphone didn't start - resetting audio and retrying", exc_info=True)
             self._close()
-            reset_audio()
+            if not reset_audio():
+                raise
             self._open()
         self.started = time.time()
 
@@ -902,11 +596,124 @@ class Recorder:
         reset_audio()
         self._open()
 
-    def stop(self):
-        self._close()
-        if not self.chunks:
+    def audio(self):
+        """What was recorded so far (also while recording)."""
+        chunks = list(self.chunks)
+        if not chunks:
             return np.zeros(0, dtype=np.float32), self.rate
-        return np.concatenate(self.chunks), self.rate
+        return np.concatenate(chunks), self.rate
+
+    def stop(self):
+        """Stop listening and return (audio, rate). Never hangs: the recording is taken first,
+        and a microphone that won't stop is left behind (close_hung)."""
+        self.closed = True
+        audio, rate = self.audio()
+        if self.spool is not None:
+            self.spool.close()
+        self._close()
+        return audio, rate
+
+
+class Spool:
+    """A dictation written to disk while you speak (~/.babel/audio/unsaved/<id>.f32: raw 32-bit
+    float, mono, at `rate`; <id>.json says when, where and the rate). It's removed once the
+    dictation is in your history. If Babel hangs, crashes or is quit first, the next start puts
+    it into the history and transcribes it (recover_unsaved)."""
+
+    def __init__(self, recorder, app="", bundle=""):
+        self.rec = recorder
+        self.id = new_id()
+        self.written = 0
+        self.lock = threading.Lock()
+        self.done = threading.Event()
+        UNSAVED_DIR.mkdir(parents=True, exist_ok=True)
+        self.path = UNSAVED_DIR / f"{self.id}.f32"
+        self.meta = UNSAVED_DIR / f"{self.id}.json"
+        self.meta.write_text(json.dumps({"id": self.id, "ts": now_ts(), "rate": int(recorder.rate),
+                                         "app": app or "", "bundle": bundle or ""}), encoding="utf-8")
+        self.f = open(self.path, "ab")
+        threading.Thread(target=self._run, daemon=True, name="babel: spool").start()
+
+    def _run(self):
+        while not self.done.wait(1.0):
+            self.flush()
+
+    def flush(self):
+        with self.lock:
+            if self.f is None:
+                return
+            try:
+                chunks = self.rec.chunks
+                n = len(chunks)
+                for c in chunks[self.written:n]:
+                    self.f.write(np.asarray(c, dtype=np.float32).tobytes())
+                self.written = n
+                self.f.flush()
+            except Exception:
+                log.exception("Couldn't write the recording to disk")
+
+    def close(self):
+        """Everything recorded is on disk; the file stays until discard()."""
+        self.done.set()
+        self.flush()
+        with self.lock:
+            if self.f is not None:
+                try:
+                    self.f.close()
+                except Exception:
+                    pass
+                self.f = None
+
+    def discard(self):
+        """The dictation is saved (or there was nothing to save): the spool goes."""
+        self.close()
+        for p in (self.path, self.meta):
+            try:
+                p.unlink()
+            except FileNotFoundError:
+                pass
+            except Exception:
+                log.exception("Couldn't remove %s", p)
+
+
+def recover_unsaved(files=None):
+    """Recordings left in UNSAVED_DIR by a run that hung, crashed or was quit before their text
+    was saved: each becomes a history entry with its recording ("not transcribed"), so it can
+    be transcribed. Returns their ids. Run at start, before anything is recorded."""
+    ids = []
+    if files is None:
+        files = sorted(UNSAVED_DIR.glob("*.f32")) if UNSAVED_DIR.is_dir() else []
+    for raw in files:
+        meta_path = raw.with_suffix(".json")
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+        try:
+            rate = int(meta.get("rate") or SAMPLE_RATE)
+            data = raw.read_bytes()
+            audio = np.frombuffer(data[:len(data) - len(data) % 4], dtype=np.float32)
+            if audio.size >= rate * 0.3 and np.any(audio):
+                entry_id = str(meta.get("id") or raw.stem)
+                rel = AUDIO.save(entry_id, audio, rate, AUDIO.rel_for(entry_id))
+                if not rel:
+                    log.warning("Couldn't keep the unsaved recording %s - leaving it for the next start", raw.name)
+                    continue
+                save_history({"id": entry_id, "ts": meta.get("ts") or now_ts(), "text": "",
+                              "app": meta.get("app") or "", "bundle": meta.get("bundle") or "",
+                              "seconds": round(audio.size / rate, 1), "delivered": "failed",
+                              "failed": True, "recovered": True, "audio": rel})
+                ids.append(entry_id)
+                log.warning("Recovered a %.1fs recording that wasn't transcribed (%s)", audio.size / rate, entry_id)
+        except Exception:
+            log.exception("Couldn't recover %s", raw.name)
+            continue
+        for p in (raw, meta_path):
+            try:
+                p.unlink()
+            except Exception:
+                pass
+    return ids
 
 
 # --------------------------------------------------------------------------- where to type
@@ -1347,11 +1154,17 @@ class AudioStore:
             return bool(rel) and str(rel) in self._scan()
 
     @staticmethod
+    def rel_for(entry_id):
+        """Where a recording goes when it must be kept whatever the setting (one that wasn't
+        transcribed yet)."""
+        return f"{dt.date.today():%Y-%m}/{entry_id}.flac"
+
+    @staticmethod
     def planned(entry_id):
         """Where this dictation's recording will go, or None if recordings aren't kept."""
         if int(CFG.get("keep_audio_days", 14)) == 0:
             return None
-        return f"{dt.date.today():%Y-%m}/{entry_id}.flac"
+        return AudioStore.rel_for(entry_id)
 
     def adopt(self, src, rel):
         """Move a finished recording (a meeting track) into the store. Returns rel or None."""
@@ -2291,8 +2104,10 @@ def check_speaker_model(folder):
 # --------------------------------------------------------------------------- core
 class Dictation:
     """Records and transcribes on a worker thread. Recovers by itself: if the worker
-    stops responding or the model fails (e.g. after sleep), the next press of the
-    shortcut restarts it."""
+    stops responding or the model fails (e.g. after sleep), it's restarted (keeping the
+    loaded model when the model wasn't the problem). Nothing you say is lost: each
+    dictation is on disk while you speak (Spool) until its text is in the history, and one
+    that can't be transcribed is kept there with its recording, to transcribe again."""
 
     def __init__(self):
         self.state = "loading"
@@ -2321,17 +2136,49 @@ class Dictation:
         self.load_failures = 0           # loads in a row that failed or hung
         self.retry_at = None             # when to try loading again after an error
         self.stop_requested_at = None    # shortcut released, worker hasn't stopped the mic yet
-        self.rescue = None               # (audio, rate) saved from a stuck worker, for the next one
+        self.engine = None
+        self.engine_broken = False       # the model failed a check: the next restart loads it again
+        self.inflight = None             # the dictation being transcribed: (spool, audio, rate, target, seconds)
+        self.entry_lock = threading.Lock()
+        self.mic_failures = 0            # the microphone didn't open, in a row
+        self.relaunch_wanted = False     # the audio system is wedged: only a fresh start of Babel helps
         self.hands_free = False          # recording locked on (double-tap): no key is held
         self.paste_last_requested = False
         self.later = []                  # "transcribe again" / file jobs waiting for the mic to be free
         self.device_note_shown = False
         self.ducker = VolumeDucker()
+        unsaved = sorted(UNSAVED_DIR.glob("*.f32")) if UNSAVED_DIR.is_dir() else []
         self.restart(first=True)
+        if unsaved:
+            threading.Thread(target=self._recover, args=(unsaved,), daemon=True).start()
 
-    def restart(self, first=False):
-        """Start a fresh worker with a freshly loaded model."""
+    def _recover(self, files):
+        """Recordings a previous run didn't get to transcribe: into the history, then transcribed."""
+        ids = recover_unsaved(files)
+        if ids:
+            self.history_version += 1
+            for entry_id in ids:
+                self.q.put(("redo", entry_id, None))
+            n = len(ids)
+            self.notes.put(("A recording" if n == 1 else f"{n} recordings") +
+                           " from before Babel restarted wasn't transcribed. Transcribing it now: "
+                           "it'll be in your history.")
+
+    def restart(self, first=False, reload=False):
+        """Start a fresh worker. It keeps the loaded model if the model is fine and nobody is
+        using it (the worker got stuck on the microphone, say): then Babel is ready again at
+        once, instead of loading the model a second time."""
         self.gen += 1
+        rec = getattr(self, "recorder", None)
+        if rec is not None and not first and self.state == "recording":
+            # Restarted while recording: what was said so far goes into the history, transcribed.
+            rec.closed = True
+            audio, rate = rec.audio()
+            if audio.size >= rate * 0.3:
+                threading.Thread(target=self._keep_failed, args=(rec.spool, audio, rate, self.target, None, True),
+                                 daemon=True).start()
+            elif rec.spool is not None:
+                rec.spool.discard()
         # Closed in the background: a wedged audio system must not freeze the app.
         threading.Thread(target=self._close_quietly, args=(self.recorder,), daemon=True).start()
         self.recorder = Recorder()
@@ -2346,10 +2193,15 @@ class Dictation:
         self.q = queue.Queue()
         for item in carry:
             self.q.put(item)
-        old_engine = getattr(self, "engine", None)
-        if old_engine is not None:
-            old_engine.close()
-        self.engine = Engine()
+        old = self.engine
+        reuse = (not first and not reload and not self.engine_broken and old is not None
+                 and getattr(old, "babel_ready", False) and not getattr(old, "babel_busy", False))
+        self.engine_broken = False
+        self.engine = old if reuse else Engine()
+        inflight, self.inflight = self.inflight, None
+        if inflight is not None and not first:
+            # A transcription that hung: keep its recording in the history, to transcribe again.
+            threading.Thread(target=self._keep_failed, args=inflight, daemon=True).start()
         self.press_at = None
         self.busy_since = None
         self.ping_sent = None
@@ -2359,9 +2211,11 @@ class Dictation:
         self.loading_since = time.time()
         if not first:
             self.restarts += 1
-            log.warning("Restarting the speech engine (restart #%d)", self.restarts)
-        self._set("loading", "Loading the speech model…" if first else "Restarting the speech model…")
-        self.thread = threading.Thread(target=self._worker, args=(self.gen, self.q, self.engine), daemon=True)
+            log.warning("Restarting the speech engine (restart #%d, %s)", self.restarts,
+                        "model kept" if reuse else "loading the model again")
+        self._set("loading", "Loading the speech model…" if first else
+                  "Getting ready again…" if reuse else "Restarting the speech model…")
+        self.thread = threading.Thread(target=self._worker, args=(self.gen, self.q, self.engine, first), daemon=True)
         self.thread.start()
 
     @staticmethod
@@ -2373,18 +2227,47 @@ class Dictation:
 
     def _rescue_stuck_recording(self):
         """The worker didn't stop the mic after the shortcut was released: keep what was
-        recorded, start a fresh worker, and let it transcribe that audio."""
+        recorded in the history straight away, start a fresh worker, and let it transcribe it."""
         rec = self.recorder
-        chunks = list(rec.chunks)
-        audio = np.concatenate(chunks) if chunks else None
+        audio, rate = rec.audio()
         log.warning("The recording didn't stop after the shortcut was released - rescuing %.1fs of audio",
-                    (audio.size / rec.rate) if audio is not None else 0)
-        self.restart()
-        if audio is not None and audio.size >= rec.rate * 0.3:
-            self.rescue = (audio, rec.rate)
-            self.notes.put("The microphone got stuck. Restarting it - your text will still be typed.")
+                    audio.size / rate if rate else 0)
+        self.audio_stale = True
+        self.restart()               # keeps the recording and transcribes it (see restart)
+        if audio.size >= rate * 0.3:
+            self.notes.put("The microphone got stuck. Your recording is safe - transcribing it now.")
         else:
             self.notes.put("The microphone got stuck, so it was restarted. Try again.")
+
+    def _keep_failed(self, spool, audio, sr, target, seconds=None, transcribe=False):
+        """Put a recording that wasn't transcribed into the history ("Transcription failed",
+        with Transcribe), whatever "Keep recordings" says. transcribe: and queue it to be
+        transcribed (the text then shows in a toast). Its spool goes once it's saved."""
+        entry_id = spool.id if spool is not None else new_id()
+        try:
+            if spool is not None:
+                spool.close()
+            target = target or (None, None, None)
+            with self.entry_lock:
+                if find_entry(entry_id) is not None:
+                    return entry_id        # delivered meanwhile, after all
+                rel = AUDIO.save(entry_id, audio, sr, AUDIO.rel_for(entry_id))
+                if not rel:
+                    log.warning("Couldn't keep the recording - it stays in %s for the next start", UNSAVED_DIR)
+                    return None
+                save_history({"id": entry_id, "ts": now_ts(), "text": "", "app": target[0] or "",
+                              "bundle": target[2] or "", "seconds": seconds or round(audio.size / sr, 1),
+                              "delivered": "failed", "failed": True, "audio": rel})
+            if spool is not None:
+                spool.discard()
+            self.history_version += 1
+            log.warning("Kept a %.1fs recording that wasn't transcribed (%s)", audio.size / sr, entry_id)
+            if transcribe:
+                self.q.put(("redo", entry_id, None))
+            return entry_id
+        except Exception:
+            log.exception("Couldn't keep the recording that wasn't transcribed")
+            return None
 
     # called from the key listener (main thread) - must return fast
     def fn_down(self):
@@ -2492,7 +2375,7 @@ class Dictation:
         if self.state == "loading" and now - self.loading_since > 240:
             log.warning("Loading the speech model hung for %.0fs", now - self.loading_since)
             self.load_failures += 1
-            self.restart()
+            self.restart(reload=True)
             return
         if self.state == "error":
             if self.retry_at is None:
@@ -2500,20 +2383,22 @@ class Dictation:
                 self.retry_at = now + min(300, 15 * 2 ** min(self.load_failures, 5))
             elif now >= self.retry_at:
                 log.info("Trying to load the speech model again")
-                self.restart()
+                self.restart(reload=True)
             return
         if (self.state == "recording" and self.stop_requested_at is not None
                 and now - self.stop_requested_at > 4):
             self._rescue_stuck_recording()
             return
-        if self.press_at and self.state == "idle" and self.ping_sent is None and now - self.press_at > 2.5:
+        if (self.press_at and self.state == "idle" and self.ping_sent is None
+                and now - self.press_at > self.PRESS_LIMIT):
             log.warning("The speech engine didn't respond to the shortcut")
             self.restart()
             self.nudge = True
         elif self.state == "transcribing" and self.busy_since and now - self.busy_since > self.busy_limit:
             log.warning("Transcription hung for %.0fs", now - self.busy_since)
-            self.notes.put("The speech model got stuck. Restarting it - your text will still be saved.")
-            self.restart()
+            self.notes.put("The speech model got stuck, so it's restarting. Your recording is kept: "
+                           "click Transcribe in the history.")
+            self.restart(reload=True)
         elif self.state not in ("error", "loading") and not self.thread.is_alive():
             log.warning("The speech engine stopped unexpectedly")
             self.restart()
@@ -2534,24 +2419,45 @@ class Dictation:
         self.state, self.status = state, status
 
     def refresh_idle_status(self):
-        dev = {"metal": "GPU, fast engine", "mps": "GPU"}.get(self.engine.device, "CPU")
+        dev = "GPU" if self.engine.device == "mps" else "CPU"
         self._set("idle", f"Hold {hotkey_name(short=True)} to dictate · {dev}")
 
-    def _worker(self, gen, q, engine):
+    @staticmethod
+    def _transcribe(engine, audio, sr, language=None):
+        """The model, marked busy while it runs (a restart never reuses a model that's busy)."""
+        engine.babel_busy = True
         try:
+            return engine.transcribe(audio, sr, language) if language else engine.transcribe(audio, sr)
+        finally:
+            engine.babel_busy = False
+
+    @staticmethod
+    def _load(engine):
+        engine.babel_busy = True
+        try:
+            engine.babel_ready = False
             engine.load()
-        except Exception as e:
-            log.exception("Model failed to load")
-            if gen == self.gen:
-                self.load_failures += 1
-                self.retry_at = None
-                self._set("error", f"The speech model couldn't load ({e}). "
-                                   f"Press {hotkey_name(short=True)} to try again.")
-            return
+            engine.babel_ready = True
+        finally:
+            engine.babel_busy = False
+
+    def _worker(self, gen, q, engine, first=False):
+        if not getattr(engine, "babel_ready", False):
+            try:
+                self._load(engine)
+            except Exception as e:
+                log.exception("Model failed to load")
+                if gen == self.gen:
+                    self.load_failures += 1
+                    self.retry_at = None
+                    self._set("error", f"The speech model couldn't load ({e}). "
+                                       f"Press {hotkey_name(short=True)} to try again.")
+                return
         if gen != self.gen:
             return
         self.load_failures = 0
-        self._warm_mic()
+        if first:
+            self._warm_mic()
         kept = []
         while not q.empty():  # drop presses made while loading (but not meeting work)
             item = q.get_nowait()
@@ -2560,14 +2466,6 @@ class Dictation:
         for item in kept:
             q.put(item)
         self.refresh_idle_status()
-        if self.rescue is not None and gen == self.gen:
-            audio, sr = self.rescue
-            self.rescue = None
-            try:
-                self._deliver(gen, audio, sr)
-            except Exception:
-                log.exception("Couldn't transcribe the rescued recording")
-                self.refresh_idle_status()
 
         while gen == self.gen:
             cmd = q.get()
@@ -2578,11 +2476,25 @@ class Dictation:
                     self.press_at = None
                     self.target = frontmost_app()
                     self._prepare(self.target[1])
+                    rec = self.recorder
                     if self.audio_stale:
                         self.audio_stale = False
-                        reset_audio()
-                    self.recorder.start()
-                    engine.start_warming()
+                        if not reset_audio():
+                            self._mic_failed(gen)
+                            continue
+                    try:
+                        rec.start()
+                    except Exception:
+                        self._mic_failed(gen)
+                        continue
+                    if gen != self.gen:      # given up on while the mic was opening
+                        rec.stop()
+                        return
+                    self.mic_failures = 0
+                    try:
+                        rec.spool = Spool(rec, self.target[0], self.target[2])
+                    except Exception:
+                        log.exception("Couldn't write the recording to disk - recording in memory only")
                     self._set("recording", f"Listening… release {hotkey_name(short=True)} to finish")
                     play("Tink")
                     self.ducker.duck()
@@ -2599,18 +2511,20 @@ class Dictation:
                     if cmd == "check" and self.state == "idle":
                         # The GPU can lose the model during a long sleep: try it once.
                         try:
-                            engine.transcribe(np.zeros(SAMPLE_RATE // 2, dtype=np.float32), SAMPLE_RATE)
+                            self._transcribe(engine, np.zeros(SAMPLE_RATE // 2, dtype=np.float32), SAMPLE_RATE)
                             log.info("Health check after wake: model OK")
                         except Exception:
                             log.exception("Model broken after wake - starting a fresh one")
+                            self.engine_broken = True
                             self.ping_limit = 0      # the watchdog restarts it right away
                             continue
                     if gen == self.gen:
                         self.ping_sent = None
                         self.next_ping = time.time() + 60
                 elif cmd in ("cancel", "cancel_esc") and self.state == "recording":
-                    engine.stop_warming()
                     self.recorder.stop()
+                    if self.recorder.spool is not None:
+                        self.recorder.spool.discard()
                     self.ducker.restore()
                     self.cancel_note = ("Cancelled - nothing was typed" if cmd == "cancel_esc" else
                                         f"Cancelled - you used {hotkey_name(short=True)} "
@@ -2646,7 +2560,26 @@ class Dictation:
                     self.notes.put(f"Something went wrong ({e}). Try again.")
                     self.refresh_idle_status()
 
+    def _mic_failed(self, gen):
+        """The microphone didn't open (in time). Twice in a row means the audio system is
+        wedged, which only a fresh start of Babel fixes (the app does that when you're idle)."""
+        log.warning("The microphone didn't start", exc_info=True)
+        self.press_at = None
+        self.audio_stale = True
+        self.mic_failures += 1
+        if gen != self.gen:
+            return
+        if self.mic_failures >= 2:
+            self.relaunch_wanted = True
+            self.notes.put("The Mac's audio system isn't responding, so Babel restarts itself. One moment.")
+        else:
+            self.notes.put("The microphone didn't respond. Try again in a moment.")
+        self.refresh_idle_status()
+
     TAP_SECONDS = 0.3   # a press shorter than this is a tap (two taps: hands-free)
+    # The worker didn't start recording after a press: stuck. Longer than resetting the audio
+    # system and opening the mic may take (both bounded), so those report for themselves.
+    PRESS_LIMIT = 9.5
     KEEP_JOBS = ("meet", "meet_speakers", "redo", "file")   # survive a restart of the worker
 
     def _meet_chunk(self, meeting, key, start, end, audio):
@@ -2654,7 +2587,7 @@ class Dictation:
         try:
             self.busy_limit = 60 + 3 * (len(audio) / SAMPLE_RATE)
             self.busy_since = time.time()
-            text = self.engine.transcribe(audio, SAMPLE_RATE)
+            text = self._transcribe(self.engine, audio, SAMPLE_RATE)
             text = apply_words(text or "", dict(CFG, snippets=[], spoken_commands=False))
             meeting.add(key, start, end, text)
         except Exception:
@@ -2684,7 +2617,7 @@ class Dictation:
                         continue
                     self.busy_limit = 60 + 3 * (len(audio) / sr)
                     self.busy_since = time.time()
-                    text = self.engine.transcribe(audio, sr)
+                    text = self._transcribe(self.engine, audio, sr)
                     text = apply_words(text or "", dict(CFG, snippets=[], spoken_commands=False))
                     if text and turns.add(key, start, end, text):
                         names.setdefault(key, f"Speaker {key[1:]}")
@@ -2707,24 +2640,39 @@ class Dictation:
             shutil.rmtree(workdir, ignore_errors=True)
 
     def _finish(self, gen):
-        held = time.time() - self.recorder.started
-        audio, sr = self.recorder.stop()
+        rec = self.recorder
+        held = time.time() - rec.started
+        audio, sr = rec.stop()
         self.ducker.restore()
         if gen != self.gen:
             return   # the mic hung and the watchdog already rescued this recording
         self._set("transcribing", "Transcribing…")   # the mic is off: never "Listening" from here on
+        if rec.close_hung:
+            self.audio_stale = True                  # reset the audio system before the next one
         shortest = CFG["min_hold_seconds"]
         if CFG.get("hands_free") == "double_tap":
             shortest = max(shortest, self.TAP_SECONDS)   # the first tap of a double-tap isn't a dictation
         if held < shortest or audio.size < sr * 0.2:
+            if rec.spool is not None:
+                rec.spool.discard()
             self.refresh_idle_status()
             return
-        self._deliver(gen, audio, sr)
+        try:
+            self._deliver(gen, audio, sr, rec.spool)
+        except Exception:
+            # Whatever went wrong, the recording stays: in the history, to transcribe again.
+            if gen == self.gen and self.inflight is not None:
+                self.inflight = None
+                self._keep_failed(rec.spool, audio, sr, self.target)
+            raise
 
-    def _deliver(self, gen, audio, sr):
-        """Transcribe a finished recording and put the text where you're typing."""
+    def _deliver(self, gen, audio, sr, spool=None):
+        """Transcribe a finished recording and put the text where you're typing. spool: the
+        recording on disk, removed once the text is saved."""
         if not np.any(audio):
             # pure digital silence: the mic wasn't really delivering (typical right after wake)
+            if spool is not None:
+                spool.discard()
             reset_audio()
             self.notes.put("The microphone wasn't ready, so nothing was recorded. It's fixed now - try again.")
             self.refresh_idle_status()
@@ -2736,30 +2684,30 @@ class Dictation:
         self._set("transcribing", "Transcribing…")
         t0 = time.time()
         engine = self.engine
-        entry_id = new_id()
+        entry_id = spool.id if spool is not None else new_id()
+        if gen == self.gen:
+            self.inflight = (spool, audio, sr, self.target, seconds)
         try:
-            text = engine.transcribe(audio, sr)
+            text = self._transcribe(engine, audio, sr)
         except Exception:
             log.exception("Transcription failed - reloading the model and trying again")
             if gen == self.gen:
                 self._set("transcribing", "Reloading the speech model…")
             self.busy_since = time.time()
             try:
-                engine.load()
-                text = engine.transcribe(audio, sr)
+                self._load(engine)
+                text = self._transcribe(engine, audio, sr)
             except Exception:
                 # Keep the recording, so it can be retried from the history.
-                rel = AUDIO.save(entry_id, audio, sr)
-                if not rel:
-                    raise
                 log.exception("Transcription failed twice - the recording is kept for a retry")
-                save_history({"id": entry_id, "ts": now_ts(), "text": "", "app": self.target[0] or "", "bundle": self.target[2] or "",
-                              "seconds": seconds, "delivered": "failed", "failed": True, "audio": rel})
-                self.history_version += 1
+                if gen == self.gen:
+                    self.inflight = None
+                if self._keep_failed(spool, audio, sr, self.target, seconds) is None:
+                    raise
                 self.busy_since = None
                 self.next_ping = 0          # check the engine right away
                 if gen == self.gen:
-                    self.notes.put("Transcription failed. Your recording is kept: click Retry in the history.")
+                    self.notes.put("Transcription failed. Your recording is kept: click Transcribe in the history.")
                     self.refresh_idle_status()
                 return
         log.info("%.1fs audio -> %.2fs transcribe", seconds, time.time() - t0)
@@ -2775,6 +2723,9 @@ class Dictation:
             self.busy_since = None
         if not text:
             if not abandoned:
+                self.inflight = None
+                if spool is not None:
+                    spool.discard()
                 self.notes.put("Didn't catch anything")
                 self.refresh_idle_status()
             return
@@ -2782,14 +2733,22 @@ class Dictation:
         if rel:
             extra["audio"] = rel
         if abandoned:
-            save_history(dict({
-                "id": entry_id, "ts": now_ts(),
-                "text": text, "app": "", "seconds": seconds, "delivered": "popup",
-            }, **extra))
+            # The watchdog gave up on this one and kept the recording in the history: fill it in.
+            with self.entry_lock:
+                if find_entry(entry_id) is not None:
+                    update_entry(entry_id, text=text, failed=None, delivered="popup", **extra)
+                    rel = None            # its recording is already kept
+                else:
+                    save_history(dict({
+                        "id": entry_id, "ts": now_ts(),
+                        "text": text, "app": "", "seconds": seconds, "delivered": "popup",
+                    }, **extra))
             self.history_version += 1
             self.toasts.put(text)
             if rel:
                 AUDIO.save(entry_id, audio, sr, rel)
+            if spool is not None:
+                spool.discard()
             return
 
         # Where are you now? (You may have clicked into another app or field
@@ -2816,11 +2775,21 @@ class Dictation:
             delivered = "popup" if target is False else "type"
 
         # Save first, so nothing is lost even if typing fails.
-        save_history(dict({
+        entry = dict({
             "id": entry_id, "ts": now_ts(),
             "text": text, "app": app_name or "", "bundle": bundle or "", "seconds": seconds, "delivered": delivered,
-        }, **extra))
+        }, **extra)
+        with self.entry_lock:
+            if gen != self.gen and find_entry(entry_id) is not None:
+                # restarted meanwhile, and the recording was kept as "failed": fill that in
+                update_entry(entry_id, **dict(entry, id=None, ts=None, failed=None))
+            else:
+                save_history(entry)
+        if gen == self.gen:
+            self.inflight = None
         self.history_version += 1
+        if spool is not None and not rel:
+            spool.discard()               # the text is saved (with a recording: after it's written)
 
         if delivered == "type":
             try:
@@ -2833,6 +2802,8 @@ class Dictation:
         if rel:
             AUDIO.save(entry_id, audio, sr, rel)
             self.history_version += 1     # the ▶ button appears once the file is there
+            if spool is not None:
+                spool.discard()
         self.refresh_idle_status()
 
     def _redo(self, gen, entry_id, language):
@@ -2846,14 +2817,18 @@ class Dictation:
         self.busy_since = time.time()
         self._set("transcribing", "Transcribing again…")
         try:
-            text = self.engine.transcribe(audio, sr, language or None)
+            text = self._transcribe(self.engine, audio, sr, language or None)
         finally:
             if gen == self.gen:
                 self.busy_since = None
         text = apply_words(text) if text else ""
         if e.get("failed"):
             if text:
-                update_entry(entry_id, text=text, raw=None, failed=None, delivered="popup")
+                keep = int(CFG.get("keep_audio_days", 14)) != 0
+                update_entry(entry_id, text=text, raw=None, failed=None, recovered=None, delivered="popup",
+                             audio=None if not keep else e["audio"])
+                if not keep:
+                    AUDIO.delete(e["audio"])   # it was only kept until it was transcribed
                 self.toasts.put(text)
             else:
                 self.notes.put("Still nothing heard in that recording.")
@@ -2878,7 +2853,7 @@ class Dictation:
                 self.busy_since = time.time()
                 part = f" ({i + 1}/{len(pieces)})" if len(pieces) > 1 else ""
                 self._set("transcribing", f"Transcribing {name}{part}…")
-                t = self.engine.transcribe(piece, sr)
+                t = self._transcribe(self.engine, piece, sr)
                 if t:
                     texts.append(t.strip())
             self.busy_since = None
@@ -4194,7 +4169,6 @@ const SETTINGS = [
   {k:'transcript_mode', label:'Filler words', hint:'Transcribe 2 Nano.', type:'select', opts:[['clean','Leave out “uh” and repeats'],['verbatim','Keep everything as spoken']]},
  ]},
  {group:'Advanced', items:[
-  {k:'fast_engine', label:'Fast engine', hint:'Runs Transcribe 2 Nano on Metal kernels written for Apple’s GPUs: the same text, several times faster, less memory. Needs macOS 26. Gets its model ready by itself the first time (a minute or two, about 1 GB).', type:'toggle', restart:true},
   {k:'device', label:'Run the speech model on', type:'select', restart:true, opts:[['auto','Automatic'],['mps','Graphics chip (faster)'],['cpu','Processor']]},
   {k:'min_hold_seconds', label:'Ignore shortcut taps shorter than', type:'select', opts:[[0.2,'0.2 seconds'],[0.3,'0.3 seconds'],[0.5,'0.5 seconds']]},
  ]},
@@ -4476,7 +4450,7 @@ function rowFor(e, d, res){
   const row = document.createElement('div'); row.className = 'row' + (OPEN.has(e.id) ? ' open' : '') + (e.failed ? ' failed' : '');
   const t = document.createElement('div'); t.className = 't';
   if (EDITING === e.id) { t.contentEditable = 'true'; t.textContent = e.text; }
-  else if (e.failed) t.textContent = 'Transcription failed. The recording is kept.';
+  else if (e.failed) t.textContent = e.recovered ? 'Not transcribed yet: Babel stopped before it could. The recording is kept.' : 'Not transcribed: something went wrong. The recording is kept.';
   else t.innerHTML = BabelHistory.highlight(e.text, res);
   const m = document.createElement('div'); m.className = 'm';
   m.textContent = d.toLocaleTimeString(undefined, {hour:'2-digit', minute:'2-digit'}) + (e.app ? ' · ' + e.app : '') + (e.edited ? ' · edited' : '');
@@ -4526,13 +4500,14 @@ function rowFor(e, d, res){
     }, 'primary'), button('Cancel', () => { EDITING = null; render(); }));
     setTimeout(() => { t.focus(); const r = document.createRange(); r.selectNodeContents(t); r.collapse(false); const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r); }, 0);
   } else {
-    if (e.failed && e.audio) acts.appendChild(button('Retry', () => post('redo', {id: e.id}), 'primary'));
+    if (e.failed && e.audio) acts.appendChild(button('Transcribe', () => post('redo', {id: e.id}), 'primary'));
     if (!e.failed) acts.appendChild(button('Edit', () => { EDITING = e.id; OPEN.add(e.id); render(); }));
     if (e.audio) {
       acts.appendChild(PLAYING === e.id ? button('■ Stop', () => post('stopPlay')) : button('▶ Play', () => post('play', {id: e.id})));
       if (!e.failed) {
+        acts.appendChild(button('Transcribe again', () => post('redo', {id: e.id})));
         const sel = document.createElement('select');
-        const first = document.createElement('option'); first.textContent = 'Transcribe again…'; first.value = ''; sel.appendChild(first);
+        const first = document.createElement('option'); first.textContent = 'In another language…'; first.value = ''; sel.appendChild(first);
         for (const [v, txt] of LANGS) { const o = document.createElement('option'); o.value = v; o.textContent = txt; sel.appendChild(o); }
         sel.addEventListener('click', ev => ev.stopPropagation());
         sel.addEventListener('change', () => { if (sel.value) post('redo', {id: e.id, language: sel.value}); sel.value = ''; });
@@ -5840,13 +5815,19 @@ def run_app():
             if up.restart_now:
                 up.restart_now = False
                 self.relaunch()
+            if (d.relaunch_wanted and d.state == "idle" and self.hud.kind != "toast"
+                    and (self.meeting is None or self.meeting.finished)):
+                # The audio system stopped answering: a fresh start of Babel is what fixes it.
+                d.relaunch_wanted = False
+                log.warning("The microphone stopped responding - restarting Babel")
+                self.relaunch(show=False)
             self.hud.tick(now)
 
         @objc.python_method
         def on_state_change(self, old, new):
             hud = self.hud
             if new == "loading":
-                hud.status("Starting Babel…" if old is None else "Restarting the speech model…",
+                hud.status("Starting Babel…" if old is None else self.dictation.status,
                            "spinner", kind="loading")
             elif new == "recording":
                 if CFG["show_hud"]:
@@ -6158,12 +6139,13 @@ def run_app():
             self.push()
 
         @objc.python_method
-        def relaunch(self):
-            """Quit and start again, with the window open."""
-            try:
-                SHOW_FLAG.touch()
-            except Exception:
-                pass
+        def relaunch(self, show=True):
+            """Quit and start again (with the window open, unless show is False)."""
+            if show:
+                try:
+                    SHOW_FLAG.touch()
+                except Exception:
+                    pass
             if is_managed():
                 cmd = ["/bin/sh", "-c", 'sleep 1; exec /bin/launchctl kickstart "$0"', _job()]
             else:
@@ -6194,7 +6176,7 @@ def selftest():
     """Used by the installer: load the model and transcribe some silence."""
     print("Loading model (first time can take a minute)…", flush=True)
     t0 = time.time()
-    e = Engine(allow_metal=False)   # checks the PyTorch engine, which Babel always falls back on
+    e = Engine()
     e.load()
     print(f"OK - model runs on {e.device.upper()}, loaded in {time.time() - t0:.1f}s", flush=True)
     t0 = time.time()
