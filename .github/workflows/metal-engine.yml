@@ -1,0 +1,95 @@
+# Builds Babel's fast speech engine (app/metal: babel-metal, on cohere-metal's Metal kernels) on a Mac.
+# The release workflow calls it and puts the result in the release zip; it also runs on every push to
+# main that touches app/metal, so a build problem shows up before anyone tags a release.
+#
+# GitHub sometimes has no Mac of a kind free (the job is then cancelled after about 15 minutes, "not
+# acquired"). So: a macOS 26 Mac (the newest Xcode) first; if none came, one of the far more common
+# macOS 15 Apple silicon Macs (Xcode 26.3); if none came either, an Intel Mac builds the same Apple
+# silicon program (it can't start it, so it skips the start-up check). Building needs macOS 26's SDK
+# (Xcode 26 or later); the program starts on macOS 15 and runs the model on macOS 26.
+#
+# Outputs for the release: built=yes when one of them made babel-metal; failed=yes when a build ran and
+# broke (a real problem: no release). Neither means GitHub had no Mac at all.
+name: Fast engine
+
+on:
+  push:
+    branches: [main]
+    paths: ["app/metal/**", ".github/workflows/metal-engine.yml"]
+  workflow_dispatch:
+  workflow_call:
+    outputs:
+      built:
+        value: ${{ (jobs.arm.outputs.built == 'yes' || jobs.arm15.outputs.built == 'yes') && 'yes' || jobs.intel.outputs.built }}
+      failed:
+        value: ${{ (jobs.arm.outputs.failed == 'yes' || jobs.arm15.outputs.failed == 'yes' || jobs.intel.outputs.failed == 'yes') && 'yes' || 'no' }}
+
+permissions:
+  contents: read
+
+jobs:
+  arm:
+    runs-on: macos-26
+    outputs:
+      built: ${{ steps.done.outputs.built }}
+      failed: ${{ steps.broke.outputs.failed }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash .github/build-metal.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: babel-metal
+          path: ${{ runner.temp }}/babel-metal.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+      - id: done
+        run: echo "built=yes" >> "${GITHUB_OUTPUT}"
+      - id: broke
+        if: failure()
+        run: echo "failed=yes" >> "${GITHUB_OUTPUT}"
+
+  arm15:
+    needs: arm
+    # Only when the macOS 26 Mac never came: a build that broke there breaks here too.
+    if: always() && needs.arm.result == 'cancelled'
+    runs-on: macos-15
+    outputs:
+      built: ${{ steps.done.outputs.built }}
+      failed: ${{ steps.broke.outputs.failed }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash .github/build-metal.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: babel-metal
+          path: ${{ runner.temp }}/babel-metal.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+      - id: done
+        run: echo "built=yes" >> "${GITHUB_OUTPUT}"
+      - id: broke
+        if: failure()
+        run: echo "failed=yes" >> "${GITHUB_OUTPUT}"
+
+  intel:
+    needs: [arm, arm15]
+    # Only when neither Apple silicon Mac came.
+    if: always() && needs.arm.result == 'cancelled' && needs.arm15.result == 'cancelled'
+    runs-on: macos-15-intel
+    outputs:
+      built: ${{ steps.done.outputs.built }}
+      failed: ${{ steps.broke.outputs.failed }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash .github/build-metal.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: babel-metal
+          path: ${{ runner.temp }}/babel-metal.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+      - id: done
+        run: echo "built=yes" >> "${GITHUB_OUTPUT}"
+      - id: broke
+        if: failure()
+        run: echo "failed=yes" >> "${GITHUB_OUTPUT}"

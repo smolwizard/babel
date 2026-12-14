@@ -142,6 +142,7 @@ print("dictation")
 mode = {"text": "hello babble"}
 class FakeEngine:
     def __init__(s): s.device = "mps"; s.langs = []
+    close = start_warming = stop_warming = lambda s: None   # the fast engine's hooks
     def load(s): pass
     def transcribe(s, a, sr, language=None):
         s.langs.append(language)

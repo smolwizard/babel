@@ -16,7 +16,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  metal:
+    uses: ./.github/workflows/metal-engine.yml
+
   release:
+    needs: metal
+    # Also when GitHub had no Mac for the fast engine: then this release goes out without it
+    # (Babel uses PyTorch, as before 3.8). A fast engine build that ran and broke stops it.
+    if: always()
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,13 +38,48 @@ jobs:
           bash tests/static_checks.sh
           python3 -I tests/features_test.py
           python3 -I tests/meetings_test.py
+          python3 -I tests/metal_engine_test.py
           node tests/history_lib_test.js
           node tests/popover_smoke_test.js
+
+      - name: Did the fast engine build?
+        env:
+          BUILT: ${{ needs.metal.outputs.built }}
+          FAILED: ${{ needs.metal.outputs.failed }}
+        run: |
+          if [[ "${BUILT}" == "yes" ]]; then
+            echo "Fast engine: built."
+          elif [[ "${FAILED}" == "yes" ]]; then
+            echo "::error::The fast engine build broke (see the metal jobs), so nothing is released."
+            exit 1
+          else
+            echo "::warning::GitHub had no Mac free to build the fast engine: this release goes out without it."
+          fi
+
+      - name: Get the fast engine (built on a Mac by the metal job)
+        if: needs.metal.outputs.built == 'yes'
+        uses: actions/download-artifact@v4
+        with:
+          name: babel-metal
+          path: ${{ runner.temp }}/metal-artifact
+
+      - name: Unpack the fast engine
+        if: needs.metal.outputs.built == 'yes'
+        run: |
+          mkdir -p "${RUNNER_TEMP}/metal"
+          tar -xzf "${RUNNER_TEMP}/metal-artifact/babel-metal.tar.gz" -C "${RUNNER_TEMP}/metal"
 
       - name: Build and sign
         env:
           BABEL_SIGNING_KEY: ${{ secrets.BABEL_SIGNING_KEY }}
-        run: bash .github/build-release.sh "${GITHUB_REF_NAME}" dist
+          BABEL_METAL_DIR: ${{ needs.metal.outputs.built == 'yes' && format('{0}/metal', runner.temp) || '' }}
+        run: |
+          bash .github/build-release.sh "${GITHUB_REF_NAME}" dist
+          if [[ -z "${BABEL_METAL_DIR}" ]]; then
+            { echo "> This build doesn't include the fast engine (GitHub had no Mac free to build it)."
+              echo "> Babel uses its PyTorch engine; a later release brings the fast engine."
+              echo; cat dist/notes.md; } > dist/notes.tmp && mv dist/notes.tmp dist/notes.md
+          fi
 
       - name: Publish the release
         env:

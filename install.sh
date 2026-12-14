@@ -138,7 +138,29 @@ install_code() {
   if [[ -f "${SRC}/release-key.pub" ]]; then
     install -m 644 "${SRC}/release-key.pub" "${BABEL_HOME}/app/release-key.pub"
   fi
+  install_metal
   write_source_info
+}
+
+# The fast engine (app/metal): babel-metal and its kernels come built in a release zip; a git
+# checkout has only the sources, and Babel then uses its PyTorch engine. Babel exports the model
+# for it on first use (into ~/.babel/model-metal, kept across updates).
+install_metal() {
+  local M="${BABEL_HOME}/app/metal"
+  rm -rf "${M}.new"
+  mkdir -p "${M}.new"
+  for f in export.py REVISION LICENSE; do
+    [[ -f "${SRC}/metal/${f}" ]] && install -m 644 "${SRC}/metal/${f}" "${M}.new/${f}"
+  done
+  if [[ -x "${SRC}/metal/babel-metal" && -d "${SRC}/metal/cohere-metal_CohereMetal.bundle" ]]; then
+    install -m 755 "${SRC}/metal/babel-metal" "${M}.new/babel-metal"
+    cp -R "${SRC}/metal/cohere-metal_CohereMetal.bundle" "${M}.new/"
+    # Babel's own program, from the release it just checked: a zip downloaded in a browser
+    # marks it as from the internet, and macOS would then refuse to start it.
+    xattr -dr com.apple.quarantine "${M}.new" >/dev/null 2>&1 || true
+  fi
+  rm -rf "${M}"
+  mv "${M}.new" "${M}"
 }
 
 if [[ "${MODE}" == "status" ]]; then

@@ -49,6 +49,7 @@ mode = {"load": "ok", "run": "ok"}
 ENGINES = []
 class FakeEngine:
     def __init__(s): s.device = "mps"; s.loads = 0; ENGINES.append(s)
+    close = start_warming = stop_warming = lambda s: None   # the fast engine's hooks
     def load(s):
         s.loads += 1
         if mode["load"] == "fail": raise RuntimeError("no GPU")
@@ -185,6 +186,15 @@ d2 = b.Dictation(); run(d2, 1.0)
 e = b.find_entry("crash1")
 ok(e is not None and e.get("text") == "before the crash" and not e.get("failed") and not unsaved(),
    "a recording left by a crash is recovered and transcribed at the next start")
+
+# 14 a restart that replaces the model closes the old one (the fast engine's babel-metal stops, it
+#    may be stuck); one that keeps the model doesn't touch it
+closed = []
+e2 = d2.engine; e2.close = lambda: closed.append(e2)
+d2.restart(); until(d2, lambda: d2.state == "idle")
+ok(d2.engine is e2 and not closed, "a restart that keeps the model doesn't close it")
+d2.restart(reload=True); until(d2, lambda: d2.state == "idle")
+ok(d2.engine is not e2 and closed == [e2], "a restart that loads it again closes the old one")
 d2.gen += 1; d2.q.put("ping")
 
 print("all passed" if not failed else f"{len(failed)} failed")
